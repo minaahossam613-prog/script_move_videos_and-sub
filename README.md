@@ -61,6 +61,7 @@ The script changed in these parts:
 - **Frame language filter.** Mode `E` now selects names with no Arabic letters. All other letters pass.
 - **Extensions.** `.ts` is no longer in the default video list, because it is also a subtitle type. Add it to `$exts` if you need it.
 - **Same code in two files.** The body of `move_videos.ps1` is the same as the PowerShell part of `move_videos_part9.bat`. Change both files together.
+- **Window.** The program opens a WinForms window (it is part of PowerShell, so nothing to install). The window shows every match with a tick, so you can clear the rows you do not want before you move. Use `-Console` for the old text screen.
 - The `.exe` was **not** rebuilt. It still contains the old script. Rebuild it from `move_videos.ps1` to get these changes.
 
 ## Tests
@@ -86,7 +87,28 @@ The tests cover:
 - `.ts` files are not videos by default
 - a duplicate name writes a `FAILED` line in the log
 - the `E` and `R` language filters
+- the window: it opens, scans, moves the ticked files, writes the log, and closes
+- the text mode when the input or the output is redirected
 - the same body in both script files, the file encodings, and the README warning
+
+## Window
+
+On a desktop, the program opens a window instead of the text screen. The window starts in the folder of the script.
+
+- **Folder.** Press `Browse...` to read another folder.
+- **Filter.** Choose all languages, Arabic only, or names without Arabic letters.
+- **Scan.** The window lists each match with its folder, its score, and its extra files. Every row is ticked.
+- **Choose.** Clear the ticks of the rows you do not want. `Check all` and `Uncheck all` help you.
+- **Move checked.** The window asks you to confirm, then moves the ticked rows and shows the counts and the log path.
+- **Open log.** It opens the log file of the last move. Use it to move files back.
+
+The text mode still works. It is used when the input or the output goes to a file or a pipe, and on a computer with no desktop. You can force it:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File .\move_videos.ps1 -Console
+```
+
+The `.ps1` file takes `-Gui` to open the window even when the output is redirected.
 
 ## The three files
 

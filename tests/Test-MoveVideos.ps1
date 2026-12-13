@@ -263,6 +263,95 @@ $mdText = [IO.File]::ReadAllText($mdPath)
 Check 'README warns that files are moved' ($mdText -match 'Warning: this program MOVES your files')
 Check 'README lists the changes' ($mdText -match 'Changes in this version')
 
+# ---------------------------------------------------------------- 11. window mode
+Write-Host '11. window mode (opens, scans, moves the ticked files, closes)' -ForegroundColor Cyan
+if (-not [Environment]::UserInteractive) {
+    Write-Host '  SKIP  no desktop session' -ForegroundColor DarkGray
+} else {
+    Add-Type @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class MvWin {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    public static IntPtr Dialog(uint target) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var c = new StringBuilder(256); GetClassName(h, c, 256);
+            if (pid == target && c.ToString() == "#32770") { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static IntPtr Child(IntPtr parent, string clsPart, string text) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr h, IntPtr l) {
+            var c = new StringBuilder(256); GetClassName(h, c, 256);
+            var t = new StringBuilder(1024); GetWindowText(h, t, 1024);
+            if (c.ToString().IndexOf(clsPart, StringComparison.OrdinalIgnoreCase) >= 0 && (text == "*" || t.ToString() == text)) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static bool HasText(IntPtr parent, string part) {
+        bool hit = false;
+        EnumChildWindows(parent, delegate(IntPtr h, IntPtr l) {
+            var t = new StringBuilder(2048); GetWindowText(h, t, 2048);
+            if (t.ToString().IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) { hit = true; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return hit;
+    }
+}
+"@
+    $d = New-Case 'window mode'
+    New-File $d 'Best Movies 2024.mp4' | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
+    New-File $d 'Best Movies 2024.en.srt' | Out-Null
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','move_videos.ps1','-Gui' -WorkingDirectory $d -PassThru
+    $h = [IntPtr]::Zero
+    for ($i = 0; $i -lt 60 -and $h -eq [IntPtr]::Zero; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (-not $p.HasExited) { $p.Refresh(); if ($p.MainWindowTitle -eq 'Move Videos and Subtitles') { $h = $p.MainWindowHandle } }
+    }
+    Check 'window opens with the program name' ($h -ne [IntPtr]::Zero) 'no window after 15 seconds'
+    if ($h -ne [IntPtr]::Zero) {
+        $btnScan = [MvWin]::Child($h, 'BUTTON', 'Scan')
+        Check 'window has the Scan button' ($btnScan -ne [IntPtr]::Zero)
+        [void][MvWin]::PostMessage($btnScan, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)   # BM_CLICK
+        Start-Sleep -Seconds 3
+        Check 'window lists the video it found' ([MvWin]::HasText($h, 'Videos read: 1'))
+        Check 'window has the match list' (-not ([MvWin]::Child($h, 'SysListView32', '*') -eq [IntPtr]::Zero))
+
+        [void][MvWin]::PostMessage([MvWin]::Child($h, 'BUTTON', 'Move checked'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Seconds 2
+        $yes = [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', '&Yes')
+        Check 'window asks before it moves' ($yes -ne [IntPtr]::Zero)
+        [void][MvWin]::PostMessage($yes, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Seconds 3
+        Check 'video moved from the window' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
+        Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
+        Check 'log file written from the window' ((Get-LogFile $d).Count -eq 1)
+
+        $ok = [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', 'OK')
+        [void][MvWin]::PostMessage($ok, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Seconds 1
+        [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+        $closed = $p.WaitForExit(15000)
+        Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
+    }
+    if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }
+    Start-Sleep -Milliseconds 500
+}
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail
