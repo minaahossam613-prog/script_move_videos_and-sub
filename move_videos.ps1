@@ -3,10 +3,12 @@ param(
     [switch]$Console,   # force the text mode (no window)
     [switch]$Gui        # force the window, also when input or output is redirected
 )
+# MyCommand.Path is empty inside a packaged .exe, so the exe folder is used there
 $scriptPath = $MyInvocation.MyCommand.Path
-if (-not $scriptPath) { $scriptPath = $MyInvocation.MyCommand.Definition }
 # a relative start (".\move_videos.ps1") must still find the real folder
-if ($scriptPath -and -not [IO.Path]::IsPathRooted($scriptPath)) { $scriptPath = [IO.Path]::GetFullPath($scriptPath) }
+if ($scriptPath -and -not [IO.Path]::IsPathRooted($scriptPath)) {
+    try { $scriptPath = [IO.Path]::GetFullPath($scriptPath) } catch { $scriptPath = $null }
+}
 if ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     $env:BATDIR  = Split-Path -Parent $scriptPath                       # folder the script or exe sits in
     $env:BATFILE = $scriptPath                                          # the script itself (never moved)
@@ -23,10 +25,23 @@ $env:MV_FORCE_CONSOLE = ''
 $env:MV_FORCE_GUI = ''
 if ($Console) { $env:MV_FORCE_CONSOLE = '1' }
 if ($Gui) { $env:MV_FORCE_GUI = '1' }
-try { cmd /c "mode con cols=100 lines=45" | Out-Null } catch {}
+# The console window is sized only when one exists. A window-only .exe has none,
+# and starting cmd.exe there would open a console and hang.
+if (-not ('Win32.Con' -as [type])) {
+    Add-Type -Namespace Win32 -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'
+}
+try { if ([Win32.Con]::GetConsoleWindow() -ne [IntPtr]::Zero) { cmd /c "mode con cols=100 lines=45" | Out-Null } } catch {}
 $ErrorActionPreference = 'Stop'
 try {
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
+# the packaged .exe has no console, so this can fail there
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+# A packaged .exe (ps2exe -noConsole) has no console window at all
+if (-not ('Win32.Con' -as [type])) {
+    Add-Type -Namespace Win32 -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'
+}
+$consoleWindow = [IntPtr]::Zero
+try { $consoleWindow = [Win32.Con]::GetConsoleWindow() } catch {}
 
 # True only when a real console is attached. Redirected output has no cursor and no keys.
 $hasConsole = $false
@@ -707,10 +722,15 @@ $gui = $false
 if ($env:MV_FORCE_GUI -eq '1') {
     $gui = $true
 }
-elseif ($env:MV_FORCE_CONSOLE -ne '1' -and $hasConsole -and [Environment]::UserInteractive) {
-    try {
-        if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) { $gui = $true }
-    } catch { $gui = $false }
+elseif ($env:MV_FORCE_CONSOLE -ne '1' -and [Environment]::UserInteractive) {
+    if ($env:BATFILE -like '*.exe') {
+        # the packaged .exe has no console, so the window is the only screen
+        $gui = $true
+    } else {
+        try {
+            if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) { $gui = $true }
+        } catch { $gui = $false }
+    }
 }
 if ($gui) {
     Show-Gui
@@ -815,6 +835,15 @@ Write-Host "`nPress any key to close..." -ForegroundColor DarkGray
 [void](Wait-Key)
 
 } catch {
-    Write-Host "`nError: $($_.Exception.Message)" -ForegroundColor Red
-    try { Read-Host "Press Enter to close" } catch {}
+    $errText = $_.Exception.Message
+    if ($consoleWindow -eq [IntPtr]::Zero) {
+        # window-only build: tell the user with a box, there is no console to print to
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [Windows.Forms.MessageBox]::Show($errText, 'Move Videos - Error', 'OK', 'Error') | Out-Null
+        } catch {}
+    } else {
+        Write-Host "`nError: $errText" -ForegroundColor Red
+        try { Read-Host "Press Enter to close" } catch {}
+    }
 }

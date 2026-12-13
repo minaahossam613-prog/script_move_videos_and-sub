@@ -62,7 +62,7 @@ The script changed in these parts:
 - **Extensions.** `.ts` is no longer in the default video list, because it is also a subtitle type. Add it to `$exts` if you need it.
 - **Same code in two files.** The body of `move_videos.ps1` is the same as the PowerShell part of `move_videos_part9.bat`. Change both files together.
 - **Window.** The program opens a WinForms window (it is part of PowerShell, so nothing to install). The window shows every match with a tick, so you can clear the rows you do not want before you move. Use `-Console` for the old text screen.
-- The `.exe` was **not** rebuilt. It still contains the old script. Rebuild it from `move_videos.ps1` to get these changes.
+- **Packaged `.exe`.** `MinaHossam_MoveVideos.exe` is rebuilt from this version (1.1.0.0). It has no console, so it always opens the window. It is not signed.
 
 ## Tests
 
@@ -109,6 +109,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\move_videos.ps1 -Console
 ```
 
 The `.ps1` file takes `-Gui` to open the window even when the output is redirected.
+
+The packaged `.exe` has no console window, so it always opens the window.
 
 ## The three files
 

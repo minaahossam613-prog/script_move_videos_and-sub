@@ -341,11 +341,19 @@ public static class MvWin {
         Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
         Check 'log file written from the window' ((Get-LogFile $d).Count -eq 1)
 
-        $ok = [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', 'OK')
-        [void][MvWin]::PostMessage($ok, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-        Start-Sleep -Seconds 1
+        for ($k = 0; $k -lt 10; $k++) {
+            $box = [MvWin]::Dialog([uint32]$p.Id)
+            if ($box -eq [IntPtr]::Zero) { break }
+            $ok = [MvWin]::Child($box, 'BUTTON', 'OK')
+            if ($ok -ne [IntPtr]::Zero) { [void][MvWin]::PostMessage($ok, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) }
+            Start-Sleep -Milliseconds 600
+        }
         [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
         $closed = $p.WaitForExit(15000)
+        if (-not $closed) {
+            [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            $closed = $p.WaitForExit(8000)
+        }
         Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
     }
     if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }
