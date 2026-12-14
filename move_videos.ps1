@@ -1,7 +1,8 @@
 ﻿# ---- path setup: the folder that holds the script or the exe ----
 param(
     [switch]$Console,   # force the text mode (no window)
-    [switch]$Gui        # force the window, also when input or output is redirected
+    [switch]$Gui,       # force the window, also when input or output is redirected
+    [switch]$DryRun     # plan 3.7: show the plan and write DRY log lines, move nothing
 )
 # MyCommand.Path is empty inside a packaged .exe, so the exe folder is used there
 $scriptPath = $MyInvocation.MyCommand.Path
@@ -25,6 +26,8 @@ $env:MV_FORCE_CONSOLE = ''
 $env:MV_FORCE_GUI = ''
 if ($Console) { $env:MV_FORCE_CONSOLE = '1' }
 if ($Gui) { $env:MV_FORCE_GUI = '1' }
+if (-not $env:MV_DRYRUN) { $env:MV_DRYRUN = '' }
+if ($DryRun) { $env:MV_DRYRUN = '1' }
 # The console window is sized only when one exists. A window-only .exe has none,
 # and starting cmd.exe there would open a console and hang.
 if (-not ('Win32.Con' -as [type])) {
@@ -153,7 +156,15 @@ function Get-Stems([string]$fileName) {
 # half coverage (words of the folder found in the video). A short folder name alone can not reach 100%.
 function Get-MatchScore($videoTokens, $folderTokens) {
     if ($folderTokens.Count -eq 0 -or $videoTokens.Count -eq 0) { return 0 }
-    $inter = @($videoTokens | Where-Object { $folderTokens -contains $_ }).Count
+    $set = $null
+    # A HashSet scores in constant time per word; a plain array scan is slow on big folders (plan 3.1).
+    if ($folderTokens -is [System.Collections.Generic.HashSet[string]]) { $set = $folderTokens }
+    else {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($w in $folderTokens) { [void]$set.Add($w) }
+    }
+    $inter = 0
+    foreach ($w in $videoTokens) { if ($set.Contains($w)) { $inter++ } }
     if ($inter -eq 0) { return 0 }
     $precision = $inter / $videoTokens.Count
     $coverage  = $inter / $folderTokens.Count
@@ -173,27 +184,54 @@ function Test-Lang([string]$name, [string]$langMode) {
 # that carry extra tags, for example: "[Arabic] Best Movies 2024 [site.com].srt".
 # Returns scored matches: @{ File; Score } where Score is the companion-vs-video name score
 # (1 for an exact name), so the caller can give each file to its single best video.
+# Each entry of $othersInfo carries File, Keys, KeyScores and Ext, computed once at the scan
+# start (plan 3.1). Entries without KeyScores (older callers) are handled too.
+# When $script:CompanionIndex exists (built by the scan, plan 3.1), only its candidates
+# are scored: files that share at least one score word or the exact key. A file with no
+# shared word scores 0, exactly as the full loop decided.
 function Get-CompanionMatches($video, $othersInfo) {
     $c = $script:Config
     $key = Get-Key $video.BaseName
     if (-not $key) { return @() }
     $vt = @(Get-ScoreTokens $video.BaseName)
-    @($othersInfo | ForEach-Object {
-        $ext = $_.File.Extension.ToLower()
+    $pool = $othersInfo
+    $idx = $null
+    if ($script:CompanionIndex) { $idx = $script:CompanionIndex }
+    if ($idx) {
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        $pool = @()
+        if ($idx.ByKey.ContainsKey($key)) {
+            foreach ($info in $idx.ByKey[$key]) { if ($seen.Add($info.File.FullName)) { $pool += $info } }
+        }
+        foreach ($w in $vt) {
+            if ($idx.ByWord.ContainsKey($w)) {
+                foreach ($info in $idx.ByWord[$w]) { if ($seen.Add($info.File.FullName)) { $pool += $info } }
+            }
+        }
+    }
+    @($pool | ForEach-Object {
+        $info = $_
+        $ext = $null
+        if ($info.PSObject.Properties.Name -contains 'Ext') { $ext = $info.Ext } else { $ext = $info.File.Extension.ToLower() }
         if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return }
         $score = 0.0
         $exact = $false
-        if ($_.Keys -contains $key) { $score = 1.0; $exact = $true }
+        if ($info.Keys -contains $key) { $score = 1.0; $exact = $true }
         elseif ($c.MatchCompanions) {
-            foreach ($k in $_.Keys) {
+            $keyScores = $null
+            if ($info.PSObject.Properties.Name -contains 'KeyScores') { $keyScores = $info.KeyScores }
+            for ($ki = 0; $ki -lt @($info.Keys).Count; $ki++) {
+                $k = $info.Keys[$ki]
                 if (-not $k) { continue }
-                $s = Get-MatchScore $vt @(Get-ScoreTokens $k)
+                if ($keyScores -and $ki -lt @($keyScores).Count) { $kt = $keyScores[$ki] }
+                else { $kt = @(Get-ScoreTokens $k) }
+                $s = Get-MatchScore $vt $kt
                 if ($s -gt $score) { $score = $s }
             }
             if ($score -lt $c.Threshold) { return }
         }
         else { return }
-        [pscustomobject]@{ File = $_.File; Score = $score; Exact = $exact }
+        [pscustomobject]@{ File = $info.File; Score = $score; Exact = $exact }
     })
 }
 
@@ -249,7 +287,9 @@ function Resolve-CompanionOverlaps($plan) {
 
 # ================= Step A: scan a folder and build the plan =================
 # Returns one object for the screen mode and for the window, so both behave the same.
-function Get-ScanResult([string]$scanPath, [string]$langMode) {
+# $OnProgress: scriptblock (done, total) called as the scan goes (plan 3.3).
+# $CancelCheck: scriptblock that returns $true to stop the scan between videos (plan 3.3).
+function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $CancelCheck) {
     $c = $script:Config
     $p = $scanPath
     if ($p -and $p.Length -gt 3) { $p = $p.TrimEnd('\') }
@@ -258,25 +298,95 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
 
     $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
     $folderTok = @{}
-    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-ScoreTokens $f.Name) }
+    # Plan 3.1: an inverted word index. Each word points to the folders that carry it,
+    # so a video only scores the folders that share at least one word with it.
+    # A folder with no shared word scores 0, exactly as the full loop decided.
+    $wordToFolders = @{}
+    $folderByPath = @{}
+    $folderTokSet = @{}
+    foreach ($f in $folders) {
+        $ft = @(Get-ScoreTokens $f.Name)
+        $folderTok[$f.FullName] = $ft
+        $folderByPath[$f.FullName] = $f
+        $set = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($w in $ft) { [void]$set.Add($w) }
+        $folderTokSet[$f.FullName] = $set
+        foreach ($w in $ft) {
+            if (-not $wordToFolders.ContainsKey($w)) { $wordToFolders[$w] = New-Object 'System.Collections.Generic.HashSet[string]' }
+            [void]$wordToFolders[$w].Add($f.FullName)
+        }
+    }
 
     $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -contains $_.Extension.ToLower() })
     $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
     $others    = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -notcontains $_.Extension.ToLower() -and $_.FullName -ne $env:BATFILE })
 
+    # Plan 3.1: each other file gets its Keys and its score words once, here at the start.
+    # Get-CompanionMatches then reuses them instead of recomputing them for every video.
     $othersInfo = @($others | ForEach-Object {
-        [pscustomobject]@{ File = $_; Keys = @(Get-Stems $_.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ }) }
+        $keys = @(Get-Stems $_.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ })
+        [pscustomobject]@{
+            File      = $_
+            Keys      = $keys
+            KeyScores = @($keys | ForEach-Object { @(Get-ScoreTokens $_) })
+            Ext       = $_.Extension.ToLower()
+        }
     })
     $skipped = $allVideos.Count - $videos.Count
 
+    # Plan 3.1: inverted companion indexes, built once. Each score word and each exact key
+    # points to the other files that carry it, so a video only scores its own candidates.
+    # A word carried by more than a quarter of the other files is too common to narrow the
+    # pool (for example "movie" in every name), so it is left out of the index. It still
+    # counts in the score itself, so no result changes; candidates come from rarer words
+    # or from the exact key.
+    $compByKey = @{}
+    $compByWord = @{}
+    $wordCount = @{}
+    foreach ($info in $othersInfo) {
+        foreach ($k in $info.Keys) {
+            if (-not $k) { continue }
+            if (-not $compByKey.ContainsKey($k)) { $compByKey[$k] = @() }
+            $compByKey[$k] += $info
+        }
+        $words = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($ks in $info.KeyScores) { foreach ($w in $ks) { [void]$words.Add($w) } }
+        foreach ($w in $words) {
+            if (-not $wordCount.ContainsKey($w)) { $wordCount[$w] = 0 }
+            $wordCount[$w]++
+        }
+    }
+    $wordLimit = [math]::Max(8, [int]($othersInfo.Count / 4))
+    foreach ($info in $othersInfo) {
+        $words = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($ks in $info.KeyScores) { foreach ($w in $ks) { [void]$words.Add($w) } }
+        foreach ($w in $words) {
+            if ($wordCount[$w] -gt $wordLimit) { continue }
+            if (-not $compByWord.ContainsKey($w)) { $compByWord[$w] = @() }
+            $compByWord[$w] += $info
+        }
+    }
+    $script:CompanionIndex = [pscustomobject]@{ ByKey = $compByKey; ByWord = $compByWord }
+
     $plan = @(); $noMatch = @()
     $newFolders = @{}   # name (lower case) -> the folder object that the move will create
+    $vi = 0
     foreach ($v in $videos) {
+        $vi++
+        if ($CancelCheck -and (& $CancelCheck)) { throw 'Scan cancelled.' }
+        if ($OnProgress) { & $OnProgress $vi $videos.Count }
         $vt = @(Get-ScoreTokens $v.BaseName)
         $best = $null; $bestScore = 0; $bestLen = 0; $tieFolders = @()
+        $candidates = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($w in $vt) {
+            if ($wordToFolders.ContainsKey($w)) {
+                foreach ($fp in $wordToFolders[$w]) { [void]$candidates.Add($fp) }
+            }
+        }
         foreach ($f in $folders) {
+            if (-not $candidates.Contains($f.FullName)) { continue }
             $ft = $folderTok[$f.FullName]
-            $score = Get-MatchScore $vt $ft
+            $score = Get-MatchScore $vt $folderTokSet[$f.FullName]
             if ($score -eq 0) { continue }
             # On a score tie, prefer the more specific folder (more words in its name)
             if (-not $best -or $score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
@@ -315,6 +425,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             $noMatch += $v.Name
         }
     }
+    if ($OnProgress) { & $OnProgress $videos.Count $videos.Count }
 
     # ---- Subtitles left behind in the main folder without their video (e.g. the video was moved in an earlier run) ----
     # A companion file belongs to at most one video: a tie goes to nobody (plan 1.1).
@@ -326,10 +437,13 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     # Plan 2.3: every subtitle extension follows the same orphan rule (.txt/.xml/.json3 included).
     $orphanExts = @($c.SubExts)
     $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
+    $folderIndexKeys = 0
     if ($orphans.Count -gt 0) {
-        # every video that is already in place: name -> the exact directory that holds it (main folder included)
+        # Plan 3.2: one pass over every subfolder builds the index key -> folder once.
+        # Every orphan subtitle reuses it. The first folder that holds a video wins.
         $inFolders = @{}
         foreach ($f in $folders) {
+            if ($CancelCheck -and (& $CancelCheck)) { throw 'Scan cancelled.' }
             Get-ChildItem -LiteralPath $f.FullName -File -Recurse -ErrorAction SilentlyContinue |
                 Where-Object { $c.Exts -contains $_.Extension.ToLower() } |
                 ForEach-Object { $k = Get-Key $_.BaseName; if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $_.Directory } }
@@ -338,7 +452,9 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             $k = Get-Key $v.BaseName
             if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $v.Directory }
         }
+        $folderIndexKeys = $inFolders.Count
         foreach ($o in $orphans) {
+            if ($CancelCheck -and (& $CancelCheck)) { throw 'Scan cancelled.' }
             if (-not (Test-Lang ([IO.Path]::GetFileNameWithoutExtension($o.Name)) $langMode)) { continue }
             $dest = $null
             foreach ($stem in (Get-Stems $o.Name)) {
@@ -401,7 +517,10 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
         SubFiles     = $subFiles.Count
         SubUnmatched = @($subUnmatched)
         SubWillMove  = $subWillMove
+        FolderIndexKeys = $folderIndexKeys
+        CompanionCandidates = @($compByWord.Keys).Count
     }
+    $script:CompanionIndex = $null
 }
 
 # ================= Step B: move (works with long paths, over 260 characters) =================
@@ -533,8 +652,11 @@ function Close-Log {
 
 # Moves every item of the plan. Returns the counts, the structured errors, and the log path.
 # Errors are returned as objects; the UI prints them (plan 1.4).
-function Invoke-Move($movePlan, [string]$movePath) {
+# -DryRun (plan 3.7): count and log only. No file and no folder is touched on disk.
+# $CancelCheck (plan 3.3): scriptblock that returns $true to stop between plan items.
+function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
+    $cancelled = $false
     $errors = New-Object System.Collections.Generic.List[object]
     $madeFolders = New-Object 'System.Collections.Generic.HashSet[string]'
     $newHome = $null   # the first new folder: the log goes inside it
@@ -543,7 +665,20 @@ function Invoke-Move($movePlan, [string]$movePath) {
     else { $script:logStarted = $false }
     $planList = @($movePlan)
     foreach ($idx in 0..($planList.Count - 1)) {
+        if ($CancelCheck -and (& $CancelCheck)) {
+            $cancelled = $true
+            Write-Log 'CANCELLED - the move stopped before this item'
+            break
+        }
         $item = $planList[$idx]
+        if ($DryRun) {
+            $dryExtra = @($item.Extra).Count
+            Write-Log ("DRY     " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
+            if ($item.IsNew) { Write-Log ("DRY     new folder " + $item.Folder.FullName) }
+            foreach ($e in $item.Extra) { Write-Log ("DRY     " + $e.FullName + "  ->  " + $item.Folder.FullName) }
+            if ($item.IsSub) { $extraOk += 1 + $dryExtra } else { $ok++; $extraOk += $dryExtra }
+            continue
+        }
         try {
             # a folder that the scan proposed does not exist yet
             if ($item.Folder.IsNew -and $madeFolders.Add($item.Folder.FullName)) {
@@ -588,7 +723,122 @@ function Invoke-Move($movePlan, [string]$movePath) {
     }
     Close-Log
     # If the log never opened (no writes), $script:logPath stays $null on purpose.
-    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath }
+    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath; Cancelled = $cancelled }
+}
+
+# ================= Settings file (plan 3.4, 3.5) =================
+# settings.json sits beside the program. Save writes the current Config values
+# plus the last folder. Load reads the file when it exists and ignores it when
+# it does not, when it is bad JSON, or when a value is out of range (plan 3.4).
+# Reset deletes the file; the next start then uses the defaults again.
+
+function Get-SettingsPath {
+    $dir = $env:BATDIR
+    if (-not $dir) { try { $dir = [AppDomain]::CurrentDomain.BaseDirectory } catch { $dir = $PWD.Path } }
+    return (Join-Path $dir 'settings.json')
+}
+
+function Save-Settings([string]$filePath) {
+    if (-not $filePath) { $filePath = Get-SettingsPath }
+    $c = $script:Config
+    $data = [pscustomobject]@{
+        Threshold            = [double]$c.Threshold
+        Exts                 = @($c.Exts)
+        ImgExts              = @($c.ImgExts)
+        MoveAllSameName      = [bool]$c.MoveAllSameName
+        CreateFolder         = [bool]$c.CreateFolder
+        MatchCompanions      = [bool]$c.MatchCompanions
+        IgnoreQualityTokens  = [bool]$c.IgnoreQualityTokens
+        LastFolder           = [string]$c.LastFolder
+    }
+    $json = $data | ConvertTo-Json -Depth 3
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    try {
+        [IO.File]::WriteAllText($filePath, $json, $utf8)
+    } catch {
+        try { [IO.File]::WriteAllText((Get-LongPath $filePath), $json, $utf8) } catch { throw }
+    }
+}
+
+# Reads the file into $script:Config. Any problem (no file, bad JSON, bad value)
+# restores the defaults (threshold 0.75 and the default rules), so a shared or
+# broken file can not break the run and can not leave half-applied values (plan 3.4).
+function Reset-ConfigToDefaults {
+    $c = $script:Config
+    if (-not $c) { return }
+    $c.Threshold = 0.75
+    $c.Exts = @('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v')
+    $c.ImgExts = @('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff')
+    $c.MoveAllSameName = $false
+    $c.CreateFolder = $true
+    $c.MatchCompanions = $true
+    $c.IgnoreQualityTokens = $true
+}
+
+function Load-Settings([string]$filePath) {
+    if (-not $filePath) { $filePath = Get-SettingsPath }
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { return }
+    $text = $null
+    try { $text = [IO.File]::ReadAllText($filePath) } catch { Reset-ConfigToDefaults; return }
+    $data = $null
+    try { $data = $text | ConvertFrom-Json } catch { Reset-ConfigToDefaults; return }
+    if (-not $data) { Reset-ConfigToDefaults; return }
+    $c = $script:Config
+    if ($data.PSObject.Properties.Name -contains 'Threshold') {
+        $t = 0.0
+        if ([double]::TryParse([string]$data.Threshold, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$t) -and $t -ge 0.01 -and $t -le 1.0) {
+            $c.Threshold = $t
+        } else { $c.Threshold = 0.75 }
+    }
+    foreach ($name in @('Exts', 'ImgExts')) {
+        if ($data.PSObject.Properties.Name -contains $name) {
+            $list = @()
+            foreach ($e in @($data.$name)) {
+                $v = ([string]$e).Trim().ToLower()
+                if ($v -match '^\.?[a-z0-9]+$') {
+                    if (-not $v.StartsWith('.')) { $v = '.' + $v }
+                    $list += $v
+                }
+            }
+            if ($list.Count -gt 0) { $c.$name = $list }
+        }
+    }
+    foreach ($name in @('MoveAllSameName', 'CreateFolder', 'MatchCompanions', 'IgnoreQualityTokens')) {
+        if ($data.PSObject.Properties.Name -contains $name) {
+            $b = $false
+            if ([bool]::TryParse([string]$data.$name, [ref]$b)) { $c.$name = $b }
+        }
+    }
+    if ($data.PSObject.Properties.Name -contains 'LastFolder') {
+        $lf = [string]$data.LastFolder
+        if ($lf) {
+            if ($c.PSObject.Properties.Name -contains 'LastFolder') { $c.LastFolder = $lf }
+            else { $c | Add-Member -NotePropertyName LastFolder -NotePropertyValue $lf }
+        }
+    }
+}
+
+# The last folder, from the settings data (empty string when none was saved).
+function Get-LastFolder {
+    $c = $script:Config
+    if (-not $c) { return '' }
+    if ($c.PSObject.Properties.Name -contains 'LastFolder') { return [string]$c.LastFolder }
+    return ''
+}
+
+function Set-LastFolder([string]$folder) {
+    $c = $script:Config
+    if (-not $folder) { return }
+    if ($c.PSObject.Properties.Name -contains 'LastFolder') { $c.LastFolder = $folder }
+    else { $c | Add-Member -NotePropertyName LastFolder -NotePropertyValue $folder }
+}
+
+# "Reset to defaults" in the window buttons: delete the file. The values in
+# memory stay until the next start, where the defaults apply again.
+function Remove-SettingsFile([string]$filePath) {
+    if (-not $filePath) { $filePath = Get-SettingsPath }
+    try { Remove-Item -LiteralPath $filePath -Force -ErrorAction Stop } catch {}
+    try { if (Test-Path -LiteralPath $filePath) { [IO.File]::Delete((Get-LongPath $filePath)) } } catch {}
 }
 
 # ================= Texts: the long messages of the window in one place =================
@@ -644,12 +894,20 @@ Each file moves with the Windows API (MoveFileExW) and a \\?\ long-path prefix,
 so long names and names in other alphabets work. The program never overwrites:
 a name that already exists in the target folder is an error, not a replace.
 A video that fails keeps its subtitles beside it.
+The Dry run button and the -DryRun switch show the plan and write DRY lines
+to the log without touching any file. The Cancel button stops a scan or a move
+between files; files already moved stay moved.
 
 9. Write the log
 The log move_log_YYYYMMDD_HHMMSS.txt goes inside the new folder that the run made.
 When the run makes no new folder, it goes in the scanned folder.
 One line per file: MOVED old -> new, or FAILED old -> new : reason.
 Use the log to move files back by hand. There is no automatic undo.
+
+10. Settings and the last folder
+Settings are saved in settings.json beside the program when you press Save, and
+loaded at the next start. Restore defaults deletes that file. The last scanned
+folder is saved there too and shown when the window opens again.
 '@
 }
 
@@ -794,6 +1052,9 @@ function Show-Gui {
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
 
+    Load-Settings
+    $script:cancelRequested = $false
+
     $ui = @{}
     $script:ui = $ui
     $script:lastScan = $null
@@ -846,6 +1107,8 @@ function Show-Gui {
     $txtFolder.Size     = New-Object Drawing.Size(784, 25)
     $txtFolder.Anchor   = 'Top,Left,Right'
     $txtFolder.Text     = [string]$env:BATDIR
+    $lastFolder = Get-LastFolder
+    if ($lastFolder -and (Test-Path -LiteralPath $lastFolder -PathType Container)) { $txtFolder.Text = $lastFolder }
     $ui.TxtFolder = $txtFolder
     $form.Controls.Add($txtFolder)
 
@@ -928,6 +1191,27 @@ function Show-Gui {
     })
     $form.Controls.Add($lv)
 
+    $bannerTimer = New-Object Windows.Forms.Timer
+    $bannerTimer.Interval = 150
+    $bannerTimer.Add_Tick({
+        if ($script:ui.ProgressBar -and $bannerTimer.Enabled) {
+            $u = $script:ui
+            try { $u.ProgressBar.PerformStep() } catch {}
+        }
+    })
+    $bannerTimer.Enabled = $false
+    $ui.ProgressTimer = $bannerTimer
+
+    $prog = New-Object Windows.Forms.ProgressBar
+    $prog.Location = New-Object Drawing.Point(14, 506)
+    $prog.Size     = New-Object Drawing.Size(936, 16)
+    $prog.Anchor   = 'Bottom,Left,Right'
+    $prog.Minimum  = 0
+    $prog.Maximum  = 100
+    $prog.Value    = 0
+    $ui.ProgressBar = $prog
+    $form.Controls.Add($prog)
+
     $lblStatus = New-Object Windows.Forms.Label
     $lblStatus.Location  = New-Object Drawing.Point(14, 528)
     $lblStatus.Size      = New-Object Drawing.Size(936, 20)
@@ -971,6 +1255,23 @@ function Show-Gui {
     $ui.BtnLog = $btnLog
     $form.Controls.Add($btnLog)
 
+    $btnDry = New-Object Windows.Forms.Button
+    $btnDry.Text     = 'Dry run'
+    $btnDry.Location = New-Object Drawing.Point(464, 556)
+    $btnDry.Size     = New-Object Drawing.Size(110, 32)
+    $btnDry.Anchor   = 'Bottom,Left'
+    $ui.BtnDry = $btnDry
+    $form.Controls.Add($btnDry)
+
+    $btnCancel = New-Object Windows.Forms.Button
+    $btnCancel.Text     = 'Cancel'
+    $btnCancel.Location = New-Object Drawing.Point(582, 556)
+    $btnCancel.Size     = New-Object Drawing.Size(84, 32)
+    $btnCancel.Anchor   = 'Bottom,Left'
+    $btnCancel.Enabled  = $false
+    $ui.BtnCancel = $btnCancel
+    $form.Controls.Add($btnCancel)
+
     $btnClose = New-Object Windows.Forms.Button
     $btnClose.Text     = 'Close'
     $btnClose.Location = New-Object Drawing.Point(868, 556)
@@ -997,12 +1298,25 @@ function Show-Gui {
         }
         $mode = 'A'
         if ($u.RbArabic.Checked) { $mode = 'R' } elseif ($u.RbOther.Checked) { $mode = 'E' }
+        $script:cancelRequested = $false
         $u.BtnScan.Enabled = $false
+        $u.BtnCancel.Enabled = $true
         $u.Lv.Items.Clear()
         $u.LblStatus.Text = 'Reading the folder...'
+        $u.ProgressBar.Value = 0
+        $u.ProgressBar.Maximum = 100
         [Windows.Forms.Application]::DoEvents()
+        $onProg = {
+            param($done, $total)
+            if ($total -gt 0) {
+                if ($u.ProgressBar.Maximum -ne $total) { $u.ProgressBar.Maximum = $total }
+                $u.ProgressBar.Value = [math]::Min($done, $u.ProgressBar.Maximum)
+            }
+            [Windows.Forms.Application]::DoEvents()
+        }
+        $cancelCheck = { [bool]$script:cancelRequested }
         try {
-            $scan = Get-ScanResult $path $mode
+            $scan = Get-ScanResult $path $mode $onProg $cancelCheck
             $script:lastScan = $scan
             foreach ($item in $scan.Plan) {
                 $extra = ''
@@ -1019,6 +1333,8 @@ function Show-Gui {
                 [void]$u.Lv.Items.Add($row)
             }
             $u.LblInfo.Text = "Folder: $($scan.Path)`r`nVideos read: $($scan.Videos)   |   Skipped by filter: $($scan.Skipped)   |   Folders: $($scan.Folders)   |   Subtitle files: $($scan.SubFiles) (will move: $($scan.SubWillMove))"
+            Set-LastFolder $scan.Path
+            try { Save-Settings } catch {}
             $newCount = @($scan.Plan | Where-Object { $_.IsNew }).Count
             $newText = ''
             if ($newCount -gt 0) { $newText = " $newCount new folder(s) will be made." }
@@ -1031,10 +1347,15 @@ function Show-Gui {
             }
         } catch {
             $u.LblInfo.Text = ''
-            $u.LblStatus.Text = 'Could not read the folder.'
-            [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            if ($_.Exception.Message -match 'cancelled') {
+                $u.LblStatus.Text = 'Scan cancelled. Nothing moved.'
+            } else {
+                $u.LblStatus.Text = 'Could not read the folder.'
+                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            }
         } finally {
             $u.BtnScan.Enabled = $true
+            $u.BtnCancel.Enabled = $false
         }
     }
 
@@ -1092,7 +1413,8 @@ function Show-Gui {
         $dlg.Dispose()
     }
 
-    $onMove = {
+    $makeMove = {
+        param($dryRun)
         $u = $script:ui
         if (-not $script:lastScan) {
             [Windows.Forms.MessageBox]::Show('Press Scan first.', 'Move Videos', 'OK', 'Information') | Out-Null
@@ -1119,26 +1441,61 @@ function Show-Gui {
             [Windows.Forms.MessageBox]::Show('No file is ticked.', 'Move Videos', 'OK', 'Information') | Out-Null
             return
         }
+        if ($dryRun) {
+            $script:cancelRequested = $false
+            $cancelCheck = { [bool]$script:cancelRequested }
+            $u.BtnDry.Enabled = $false
+            $u.BtnCancel.Enabled = $true
+            $u.LblStatus.Text = 'Checking without moving...'
+            $u.ProgressBar.Value = 0
+            $u.ProgressBar.Maximum = 100
+            [Windows.Forms.Application]::DoEvents()
+            try {
+                $res = Invoke-Move $chosen $script:lastScan.Path -DryRun $cancelCheck
+                $planned = $res.Ok + $res.ExtraOk
+                $msg = "Dry run: nothing moved.`r`n`r`nPlanned videos: $($res.Ok)   Planned extra files: $($res.ExtraOk)"
+                if ($res.Cancelled) { $msg += "`r`n`r`nCancelled before the end. $planned file(s) were planned before the stop." }
+                if ($res.LogPath) {
+                    $msg += "`r`n`r`nPlan log (DRY lines): $($res.LogPath)"
+                    $script:lastLog = $res.LogPath
+                    $u.BtnLog.Enabled = $true
+                }
+                [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
+            } catch {
+                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            } finally {
+                $u.BtnDry.Enabled = $true
+                $u.BtnCancel.Enabled = $false
+            }
+            return
+        }
         $answer = [Windows.Forms.MessageBox]::Show(
             "Move $($chosen.Count) item(s)?`r`n`r`nThis MOVES the files. There is no automatic undo.`r`nUse the log file to move them back.",
             'Move Videos', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
+        $script:cancelRequested = $false
+        $cancelCheck = { [bool]$script:cancelRequested }
         $u.BtnMove.Enabled = $false
+        $u.BtnCancel.Enabled = $true
         $u.LblStatus.Text = 'Moving...'
+        $u.ProgressBar.Value = 0
+        $u.ProgressBar.Maximum = 100
         [Windows.Forms.Application]::DoEvents()
         try {
-            $res = Invoke-Move $chosen $script:lastScan.Path
+            $res = Invoke-Move $chosen $script:lastScan.Path $false $cancelCheck
             $msg = "Videos moved: $($res.Ok)   Failed: $($res.Fail)`r`nSubtitle/extra files moved: $($res.ExtraOk)   Failed: $($res.ExtraFail)"
+            if ($res.Cancelled) { $msg += "`r`n`r`nCancelled: the files after the stop stay where they are." }
             if ($res.LogPath) {
                 $msg += "`r`n`r`nLog file: $($res.LogPath)"
                 $script:lastLog = $res.LogPath
                 $u.BtnLog.Enabled = $true
             }
             if ($res.Errors.Count -gt 0) {
-                $lines = @($res.Errors | Select-Object -First 8 | ForEach-Object {
-                    if ($_.IsExtra) { "$($_.File): $($_.Message)" } else { "$($_.File): $($_.Message)" }
-                })
-                $msg += "`r`n`r`nProblems:`r`n" + ($lines -join "`r`n")
+                $totalErr = $res.Errors.Count
+                $shown = @($res.Errors | Select-Object -First 8)
+                $lines = @($shown | ForEach-Object { "$($_.File): $($_.Message)" })
+                $msg += "`r`n`r`nProblems ($totalErr total):`r`n" + ($lines -join "`r`n")
+                if ($totalErr -gt $shown.Count) { $msg += "`r`n... and $($totalErr - $shown.Count) more. The full list is in the log." }
             }
             [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
             & $script:ui.Scan
@@ -1146,7 +1503,14 @@ function Show-Gui {
             [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
         } finally {
             $u.BtnMove.Enabled = $true
+            $u.BtnCancel.Enabled = $false
         }
+    }
+    $onMove = { & $makeMove $false }
+    $onDry = { & $makeMove $true }
+    $onCancel = {
+        $script:cancelRequested = $true
+        if ($script:ui.LblStatus) { $script:ui.LblStatus.Text = 'Cancelling...' }
     }
 
     $onCheckAll = {
@@ -1307,6 +1671,12 @@ function Show-Gui {
         $btnSave.Font     = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
         $grpSet.Controls.Add($btnSave)
 
+        $btnReset = New-Object Windows.Forms.Button
+        $btnReset.Text     = 'Restore defaults'
+        $btnReset.Size     = New-Object Drawing.Size(150, 32)
+        $btnReset.Location = New-Object Drawing.Point(530, 230)
+        $grpSet.Controls.Add($btnReset)
+
         $lblInfo = New-Object Windows.Forms.Label
         $lblInfo.Text      = Get-SettingsInfoText
         $lblInfo.AutoSize  = $false
@@ -1342,9 +1712,23 @@ function Show-Gui {
             $script:Config.MoveAllSameName = [bool]$chkSame.Checked
             $script:Config.CreateFolder    = [bool]$chkNew.Checked
             $script:Config.MatchCompanions = [bool]$chkMatch.Checked
+            try { Save-Settings } catch {}
             $lblSaveInfo.Text = 'Saved. The next Scan uses these values.'
         }
         $btnSave.Add_Click($onSave)
+
+        $onReset = {
+            Remove-SettingsFile
+            Reset-ConfigToDefaults
+            $txtScore.Text = [string][int](0.75 * 100)
+            $txtExts.Text = ($script:Config.Exts -join ' ')
+            $txtImg.Text = ($script:Config.ImgExts -join ' ')
+            $chkMatch.Checked = [bool]$script:Config.MatchCompanions
+            $chkSame.Checked = [bool]$script:Config.MoveAllSameName
+            $chkNew.Checked = [bool]$script:Config.CreateFolder
+            $lblSaveInfo.Text = 'Defaults restored. Press Save, then Scan again.'
+        }
+        $btnReset.Add_Click($onReset)
 
         $btnOk = New-Object Windows.Forms.Button
         $btnOk.Text     = 'Close'
@@ -1370,6 +1754,8 @@ function Show-Gui {
     $btnAll.Add_Click($onCheckAll)
     $btnNone.Add_Click($onCheckNone)
     $btnLog.Add_Click($onOpenLog)
+    $btnDry.Add_Click($onDry)
+    $btnCancel.Add_Click($onCancel)
     $btnSettings.Add_Click($onSettings)
     $btnClose.Add_Click($onClose)
     $form.AcceptButton = $btnScan
@@ -1414,6 +1800,11 @@ if ($gui) {
     return
 }
 
+# Plan 3.7: the text mode can run a dry run too: -DryRun, or the env value the
+# user sets before the start, prints the plan and writes DRY lines, moving nothing.
+$dryRun = ($env:MV_DRYRUN -eq '1')
+try { if ($PSBoundParameters.ContainsKey('DryRun')) { $dryRun = [bool]$PSBoundParameters['DryRun'] } } catch {}
+
 # the text mode needs the banner size before the first screen
 Initialize-Banner
 
@@ -1432,7 +1823,12 @@ if ($k.Key -eq 'R') { $mode = 'R' } elseif ($k.Key -eq 'E') { $mode = 'E' }
 
 # ================= Step 2: scan =================
 $Path = $env:BATDIR
+Load-Settings
+$lastFolderTxt = Get-LastFolder
+if ($lastFolderTxt -and (Test-Path -LiteralPath $lastFolderTxt -PathType Container)) { $Path = $lastFolderTxt }
 $scan = Get-ScanResult $Path $mode
+Set-LastFolder $scan.Path
+try { Save-Settings } catch {}
 $Path      = $scan.Path
 $modeName  = $scan.ModeName
 $plan      = @($scan.Plan)
@@ -1554,16 +1950,24 @@ else {
 # ================= Step 5: move =================
 if ($toMove.Count -gt 0) {
     Write-Host ""
-    $res = Invoke-Move $toMove $Path
-    foreach ($err in $res.Errors) {
-        if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
-        else {
-            Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
-            if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+    if ($dryRun) {
+        $res = Invoke-Move $toMove $Path -DryRun
+        Write-Host "Dry run: nothing moved. Planned videos: $($res.Ok)   Planned subtitle/extra files: $($res.ExtraOk)" -ForegroundColor Green
+        if ($res.LogPath) { Write-Host "Plan log (DRY lines): $($res.LogPath)" -ForegroundColor DarkGray }
+    } else {
+        $res = Invoke-Move $toMove $Path
+        foreach ($err in $res.Errors) {
+            if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
+            else {
+                Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
+                if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+            }
         }
+        $errTotal = $res.Errors.Count
+        if ($errTotal -gt 0) { Write-Host "Errors total: $errTotal (the full list is in the log)" -ForegroundColor Red }
+        Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
+        if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
     }
-    Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
-    if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
 }
 elseif ($plan.Count -gt 0) {
     Write-Host "`nCancelled."

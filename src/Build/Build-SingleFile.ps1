@@ -12,6 +12,7 @@ $order = @(
     'src/Core/Match.ps1',
     'src/Core/Scan.ps1',
     'src/Core/Move.ps1',
+    'src/Core/Settings.ps1',
     'src/Ui/Text.ps1',
     'src/Ui/Console.ps1',
     'src/Ui/Window.ps1',

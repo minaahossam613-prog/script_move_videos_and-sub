@@ -127,8 +127,11 @@ function Close-Log {
 
 # Moves every item of the plan. Returns the counts, the structured errors, and the log path.
 # Errors are returned as objects; the UI prints them (plan 1.4).
-function Invoke-Move($movePlan, [string]$movePath) {
+# -DryRun (plan 3.7): count and log only. No file and no folder is touched on disk.
+# $CancelCheck (plan 3.3): scriptblock that returns $true to stop between plan items.
+function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
+    $cancelled = $false
     $errors = New-Object System.Collections.Generic.List[object]
     $madeFolders = New-Object 'System.Collections.Generic.HashSet[string]'
     $newHome = $null   # the first new folder: the log goes inside it
@@ -137,7 +140,20 @@ function Invoke-Move($movePlan, [string]$movePath) {
     else { $script:logStarted = $false }
     $planList = @($movePlan)
     foreach ($idx in 0..($planList.Count - 1)) {
+        if ($CancelCheck -and (& $CancelCheck)) {
+            $cancelled = $true
+            Write-Log 'CANCELLED - the move stopped before this item'
+            break
+        }
         $item = $planList[$idx]
+        if ($DryRun) {
+            $dryExtra = @($item.Extra).Count
+            Write-Log ("DRY     " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
+            if ($item.IsNew) { Write-Log ("DRY     new folder " + $item.Folder.FullName) }
+            foreach ($e in $item.Extra) { Write-Log ("DRY     " + $e.FullName + "  ->  " + $item.Folder.FullName) }
+            if ($item.IsSub) { $extraOk += 1 + $dryExtra } else { $ok++; $extraOk += $dryExtra }
+            continue
+        }
         try {
             # a folder that the scan proposed does not exist yet
             if ($item.Folder.IsNew -and $madeFolders.Add($item.Folder.FullName)) {
@@ -182,5 +198,5 @@ function Invoke-Move($movePlan, [string]$movePath) {
     }
     Close-Log
     # If the log never opened (no writes), $script:logPath stays $null on purpose.
-    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath }
+    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath; Cancelled = $cancelled }
 }

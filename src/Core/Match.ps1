@@ -2,7 +2,15 @@
 # half coverage (words of the folder found in the video). A short folder name alone can not reach 100%.
 function Get-MatchScore($videoTokens, $folderTokens) {
     if ($folderTokens.Count -eq 0 -or $videoTokens.Count -eq 0) { return 0 }
-    $inter = @($videoTokens | Where-Object { $folderTokens -contains $_ }).Count
+    $set = $null
+    # A HashSet scores in constant time per word; a plain array scan is slow on big folders (plan 3.1).
+    if ($folderTokens -is [System.Collections.Generic.HashSet[string]]) { $set = $folderTokens }
+    else {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($w in $folderTokens) { [void]$set.Add($w) }
+    }
+    $inter = 0
+    foreach ($w in $videoTokens) { if ($set.Contains($w)) { $inter++ } }
     if ($inter -eq 0) { return 0 }
     $precision = $inter / $videoTokens.Count
     $coverage  = $inter / $folderTokens.Count
@@ -22,27 +30,54 @@ function Test-Lang([string]$name, [string]$langMode) {
 # that carry extra tags, for example: "[Arabic] Best Movies 2024 [site.com].srt".
 # Returns scored matches: @{ File; Score } where Score is the companion-vs-video name score
 # (1 for an exact name), so the caller can give each file to its single best video.
+# Each entry of $othersInfo carries File, Keys, KeyScores and Ext, computed once at the scan
+# start (plan 3.1). Entries without KeyScores (older callers) are handled too.
+# When $script:CompanionIndex exists (built by the scan, plan 3.1), only its candidates
+# are scored: files that share at least one score word or the exact key. A file with no
+# shared word scores 0, exactly as the full loop decided.
 function Get-CompanionMatches($video, $othersInfo) {
     $c = $script:Config
     $key = Get-Key $video.BaseName
     if (-not $key) { return @() }
     $vt = @(Get-ScoreTokens $video.BaseName)
-    @($othersInfo | ForEach-Object {
-        $ext = $_.File.Extension.ToLower()
+    $pool = $othersInfo
+    $idx = $null
+    if ($script:CompanionIndex) { $idx = $script:CompanionIndex }
+    if ($idx) {
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        $pool = @()
+        if ($idx.ByKey.ContainsKey($key)) {
+            foreach ($info in $idx.ByKey[$key]) { if ($seen.Add($info.File.FullName)) { $pool += $info } }
+        }
+        foreach ($w in $vt) {
+            if ($idx.ByWord.ContainsKey($w)) {
+                foreach ($info in $idx.ByWord[$w]) { if ($seen.Add($info.File.FullName)) { $pool += $info } }
+            }
+        }
+    }
+    @($pool | ForEach-Object {
+        $info = $_
+        $ext = $null
+        if ($info.PSObject.Properties.Name -contains 'Ext') { $ext = $info.Ext } else { $ext = $info.File.Extension.ToLower() }
         if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return }
         $score = 0.0
         $exact = $false
-        if ($_.Keys -contains $key) { $score = 1.0; $exact = $true }
+        if ($info.Keys -contains $key) { $score = 1.0; $exact = $true }
         elseif ($c.MatchCompanions) {
-            foreach ($k in $_.Keys) {
+            $keyScores = $null
+            if ($info.PSObject.Properties.Name -contains 'KeyScores') { $keyScores = $info.KeyScores }
+            for ($ki = 0; $ki -lt @($info.Keys).Count; $ki++) {
+                $k = $info.Keys[$ki]
                 if (-not $k) { continue }
-                $s = Get-MatchScore $vt @(Get-ScoreTokens $k)
+                if ($keyScores -and $ki -lt @($keyScores).Count) { $kt = $keyScores[$ki] }
+                else { $kt = @(Get-ScoreTokens $k) }
+                $s = Get-MatchScore $vt $kt
                 if ($s -gt $score) { $score = $s }
             }
             if ($score -lt $c.Threshold) { return }
         }
         else { return }
-        [pscustomobject]@{ File = $_.File; Score = $score; Exact = $exact }
+        [pscustomobject]@{ File = $info.File; Score = $score; Exact = $exact }
     })
 }
 

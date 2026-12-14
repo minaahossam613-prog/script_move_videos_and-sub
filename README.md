@@ -56,6 +56,12 @@ The score compares the words of the video name with the words of the folder name
 
 The script changed in these parts:
 
+- **Settings are saved.** Press `Save` on the Settings page and the values go to `settings.json` beside the program. The next start loads them. `Restore defaults` deletes the file. The last scanned folder is saved there too and shown when the window opens.
+- **Dry run.** The `Dry run` button and the `-DryRun` switch show the plan and write `DRY` lines to the log. No file and no folder changes.
+- **Progress and cancel.** The window has a progress bar and a `Cancel` button. The scan and the move stop between files, so a file that is moving finishes first. Files already moved stay moved.
+- **Full error count.** The window shows the total number of problems and how many more are in the log. The `Open log` button is enabled after any move.
+- **Faster scan.** Each file's words are worked out once, and each video only checks the folders and files that share a word with it. A 400-video folder scans about 30 times slower than a 10-video folder (near linear), where the old full comparison never finished in five minutes on a shared-word folder.
+
 - **Safe start from any folder.** The program finds its own folder first. If that fails, it uses the folder from the `.bat` file, then the folder of the `.exe`. Paths with spaces or an apostrophe now work.
 - **No console needed.** If output goes to a file or a pipe, the program does not try to clear the screen or resize the window. The old `handle is invalid` error is gone.
 - **New match score.** The score is now the average of two values: how much of the video name the folder covers, and how much of the folder name the video covers. The minimum is still 75%.

@@ -1,7 +1,8 @@
 # ---- path setup: the folder that holds the script or the exe ----
 param(
     [switch]$Console,   # force the text mode (no window)
-    [switch]$Gui        # force the window, also when input or output is redirected
+    [switch]$Gui,       # force the window, also when input or output is redirected
+    [switch]$DryRun     # plan 3.7: show the plan and write DRY log lines, move nothing
 )
 # MyCommand.Path is empty inside a packaged .exe, so the exe folder is used there
 $scriptPath = $MyInvocation.MyCommand.Path
@@ -25,6 +26,8 @@ $env:MV_FORCE_CONSOLE = ''
 $env:MV_FORCE_GUI = ''
 if ($Console) { $env:MV_FORCE_CONSOLE = '1' }
 if ($Gui) { $env:MV_FORCE_GUI = '1' }
+if (-not $env:MV_DRYRUN) { $env:MV_DRYRUN = '' }
+if ($DryRun) { $env:MV_DRYRUN = '1' }
 # The console window is sized only when one exists. A window-only .exe has none,
 # and starting cmd.exe there would open a console and hang.
 if (-not ('Win32.Con' -as [type])) {

@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
 . (Join-Path $root 'Core/Config.ps1')
+. (Join-Path $root 'Core/Settings.ps1')
 . (Join-Path $root 'Core/Names.ps1')
 . (Join-Path $root 'Core/Match.ps1')
 . (Join-Path $root 'Core/Move.ps1')
@@ -229,6 +230,96 @@ try {
     Check 'no path appears twice in the plan' (-not $dup11)
     Remove-Item -LiteralPath $tmp11 -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'duplicate scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- cached companion info and folder index (plan 3.1, 3.2)
+Write-Host '12. Cached companion info and folder index' -ForegroundColor Cyan
+$cachedOthers = @(
+    [pscustomobject]@{ File = (New-Object IO.FileInfo 'Best Movies 2024.en.srt'); Keys = @(Get-Stems 'Best Movies 2024.en.srt' | ForEach-Object { Get-Key $_ }); KeyScores = @(); Ext = '.srt' },
+    [pscustomobject]@{ File = (New-Object IO.FileInfo '[Arabic] Best Movies 2024 [site.com].srt'); Keys = @(Get-Stems '[Arabic] Best Movies 2024 [site.com].srt' | ForEach-Object { Get-Key $_ }); KeyScores = @(); Ext = '.srt' }
+)
+foreach ($e in $cachedOthers) { $e.KeyScores = @($e.Keys | ForEach-Object { @(Get-ScoreTokens $_) }) }
+$foundCached = @(Get-Companions $video $cachedOthers | ForEach-Object { $_.Name })
+Check 'cached companion info still finds the exact subtitle' ($foundCached -contains 'Best Movies 2024.en.srt') ($foundCached -join ', ')
+Check 'cached companion info still finds the tagged subtitle' ($foundCached -contains '[Arabic] Best Movies 2024 [site.com].srt') ($foundCached -join ', ')
+try {
+    $tmp12 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore12_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp12 'Sub/A/B/C/D/E') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp12 'Sub/A/B/C/D/E/Deep Video.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp12 'Deep Video.srt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp12 'Deep Video.en.srt'), 'x')
+    $scan12 = Get-ScanResult $tmp12 'A'
+    $names12 = @($scan12.Plan | Where-Object { $_.IsSub } | ForEach-Object { $_.Video.Name })
+    Check 'two deep orphans both move' (($names12 -contains 'Deep Video.srt') -and ($names12 -contains 'Deep Video.en.srt')) ($names12 -join ', ')
+    Check 'folder index reports its keys' ($scan12.FolderIndexKeys -ge 1) "keys=$($scan12.FolderIndexKeys)"
+    Remove-Item -LiteralPath $tmp12 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'folder index scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- settings file: save, load, reset, last folder (plan 3.4, 3.5, 3.7)
+Write-Host '13. Settings file, dry run, and scan cancel' -ForegroundColor Cyan
+try {
+    $tmp13 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore13_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp13 -Force | Out-Null
+    $cfg13 = $script:Config
+    $savedCfg = [pscustomobject]@{ Threshold = $cfg13.Threshold; Exts = @($cfg13.Exts); ImgExts = @($cfg13.ImgExts); MoveAllSameName = $cfg13.MoveAllSameName; CreateFolder = $cfg13.CreateFolder; MatchCompanions = $cfg13.MatchCompanions; IgnoreQualityTokens = $cfg13.IgnoreQualityTokens; QualityTokens = @($cfg13.QualityTokens) }
+    $cfg13.Threshold = 0.60
+    $cfg13.MoveAllSameName = $true
+    Set-LastFolder $tmp13
+    $settingsFile = Join-Path $tmp13 'settings.json'
+    Save-Settings $settingsFile
+    Check 'settings file is written' (Test-Path -LiteralPath $settingsFile)
+    $cfg13.Threshold = 0.99
+    $cfg13.MoveAllSameName = $false
+    Load-Settings $settingsFile
+    Check 'saved score comes back after load' ($cfg13.Threshold -eq 0.60) "threshold=$($cfg13.Threshold)"
+    Check 'saved rule comes back after load' ($cfg13.MoveAllSameName -eq $true)
+    Check 'last folder is kept in the settings data' ($cfg13.LastFolder -eq $tmp13) "last=$($cfg13.LastFolder)"
+    $json13 = [IO.File]::ReadAllText($settingsFile)
+    Check 'settings file holds the last folder' ($json13 -match 'LastFolder')
+    Remove-SettingsFile $settingsFile
+    Check 'reset deletes the settings file' (-not (Test-Path -LiteralPath $settingsFile))
+    $cfg13.Threshold = 0.99
+    Load-Settings $settingsFile
+    Check 'load with no file keeps the current values' ($cfg13.Threshold -eq 0.99)
+    # A bad file must not break the program: it falls back to the defaults.
+    [IO.File]::WriteAllText($settingsFile, '{ not json')
+    $cfg13.Threshold = 0.99
+    Load-Settings $settingsFile
+    Check 'bad settings file falls back to the default score' ($cfg13.Threshold -eq 0.75) "threshold=$($cfg13.Threshold)"
+    Check 'bad settings file restores the default rules' ($cfg13.CreateFolder -eq $true -and $cfg13.MoveAllSameName -eq $false)
+    # Out-of-range values in the file are rejected.
+    [IO.File]::WriteAllText($settingsFile, '{"Threshold": 5, "Exts": [".mp4"]}')
+    Load-Settings $settingsFile
+    Check 'out-of-range score in the file is rejected' ($cfg13.Threshold -eq 0.75) "threshold=$($cfg13.Threshold)"
+    Remove-Item -LiteralPath $settingsFile -Force -ErrorAction SilentlyContinue
+    # Restore the current run's values for the checks below.
+    $cfg13.Threshold = $savedCfg.Threshold
+    $cfg13.Exts = $savedCfg.Exts
+    $cfg13.ImgExts = $savedCfg.ImgExts
+    $cfg13.MoveAllSameName = $savedCfg.MoveAllSameName
+    $cfg13.CreateFolder = $savedCfg.CreateFolder
+    $cfg13.MatchCompanions = $savedCfg.MatchCompanions
+    $cfg13.IgnoreQualityTokens = $savedCfg.IgnoreQualityTokens
+    $cfg13.QualityTokens = $savedCfg.QualityTokens
+    $cfg13.PSObject.Properties.Remove('LastFolder')
+    Remove-Item -LiteralPath $tmp13 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'settings file test runs' $false $_.Exception.Message }
+try {
+    $tmp13b = Join-Path ([IO.Path]::GetTempPath()) ('mvcore13b_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp13b 'Best Movies') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp13b 'Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp13b 'Best Movies 2024.en.srt'), 'x')
+    $scan13 = Get-ScanResult $tmp13b 'A'
+    $resDry = Invoke-Move @($scan13.Plan) $tmp13b -DryRun
+    Check 'dry run counts the video as planned' ($resDry.Ok -eq 1) "ok=$($resDry.Ok) fail=$($resDry.Fail)"
+    Check 'dry run touches no file on disk' ((Test-Path -LiteralPath (Join-Path $tmp13b 'Best Movies 2024.mp4')) -and (Test-Path -LiteralPath (Join-Path $tmp13b 'Best Movies 2024.en.srt')))
+    $logDry = $null
+    if ($resDry.LogPath -and (Test-Path -LiteralPath $resDry.LogPath)) { $logDry = [IO.File]::ReadAllText($resDry.LogPath) }
+    Check 'dry run writes DRY lines in the log' ($null -ne $logDry -and $logDry -match 'DRY') ($logDry)
+    $cancelHit = $false
+    try { $null = Get-ScanResult $tmp13b 'A' $null { $true } } catch { $cancelHit = ($_.Exception.Message -match 'cancelled') }
+    Check 'scan stops when the cancel check says stop' $cancelHit
+    Remove-Item -LiteralPath $tmp13b -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'dry run test runs' $false $_.Exception.Message }
 
 # ---------------------------------------------------------------- result
 Write-Host ''

@@ -51,12 +51,20 @@ Each file moves with the Windows API (MoveFileExW) and a \\?\ long-path prefix,
 so long names and names in other alphabets work. The program never overwrites:
 a name that already exists in the target folder is an error, not a replace.
 A video that fails keeps its subtitles beside it.
+The Dry run button and the -DryRun switch show the plan and write DRY lines
+to the log without touching any file. The Cancel button stops a scan or a move
+between files; files already moved stay moved.
 
 9. Write the log
 The log move_log_YYYYMMDD_HHMMSS.txt goes inside the new folder that the run made.
 When the run makes no new folder, it goes in the scanned folder.
 One line per file: MOVED old -> new, or FAILED old -> new : reason.
 Use the log to move files back by hand. There is no automatic undo.
+
+10. Settings and the last folder
+Settings are saved in settings.json beside the program when you press Save, and
+loaded at the next start. Restore defaults deletes that file. The last scanned
+folder is saved there too and shown when the window opens again.
 '@
 }
 

@@ -4,6 +4,9 @@ function Show-Gui {
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
 
+    Load-Settings
+    $script:cancelRequested = $false
+
     $ui = @{}
     $script:ui = $ui
     $script:lastScan = $null
@@ -56,6 +59,8 @@ function Show-Gui {
     $txtFolder.Size     = New-Object Drawing.Size(784, 25)
     $txtFolder.Anchor   = 'Top,Left,Right'
     $txtFolder.Text     = [string]$env:BATDIR
+    $lastFolder = Get-LastFolder
+    if ($lastFolder -and (Test-Path -LiteralPath $lastFolder -PathType Container)) { $txtFolder.Text = $lastFolder }
     $ui.TxtFolder = $txtFolder
     $form.Controls.Add($txtFolder)
 
@@ -138,6 +143,27 @@ function Show-Gui {
     })
     $form.Controls.Add($lv)
 
+    $bannerTimer = New-Object Windows.Forms.Timer
+    $bannerTimer.Interval = 150
+    $bannerTimer.Add_Tick({
+        if ($script:ui.ProgressBar -and $bannerTimer.Enabled) {
+            $u = $script:ui
+            try { $u.ProgressBar.PerformStep() } catch {}
+        }
+    })
+    $bannerTimer.Enabled = $false
+    $ui.ProgressTimer = $bannerTimer
+
+    $prog = New-Object Windows.Forms.ProgressBar
+    $prog.Location = New-Object Drawing.Point(14, 506)
+    $prog.Size     = New-Object Drawing.Size(936, 16)
+    $prog.Anchor   = 'Bottom,Left,Right'
+    $prog.Minimum  = 0
+    $prog.Maximum  = 100
+    $prog.Value    = 0
+    $ui.ProgressBar = $prog
+    $form.Controls.Add($prog)
+
     $lblStatus = New-Object Windows.Forms.Label
     $lblStatus.Location  = New-Object Drawing.Point(14, 528)
     $lblStatus.Size      = New-Object Drawing.Size(936, 20)
@@ -181,6 +207,23 @@ function Show-Gui {
     $ui.BtnLog = $btnLog
     $form.Controls.Add($btnLog)
 
+    $btnDry = New-Object Windows.Forms.Button
+    $btnDry.Text     = 'Dry run'
+    $btnDry.Location = New-Object Drawing.Point(464, 556)
+    $btnDry.Size     = New-Object Drawing.Size(110, 32)
+    $btnDry.Anchor   = 'Bottom,Left'
+    $ui.BtnDry = $btnDry
+    $form.Controls.Add($btnDry)
+
+    $btnCancel = New-Object Windows.Forms.Button
+    $btnCancel.Text     = 'Cancel'
+    $btnCancel.Location = New-Object Drawing.Point(582, 556)
+    $btnCancel.Size     = New-Object Drawing.Size(84, 32)
+    $btnCancel.Anchor   = 'Bottom,Left'
+    $btnCancel.Enabled  = $false
+    $ui.BtnCancel = $btnCancel
+    $form.Controls.Add($btnCancel)
+
     $btnClose = New-Object Windows.Forms.Button
     $btnClose.Text     = 'Close'
     $btnClose.Location = New-Object Drawing.Point(868, 556)
@@ -207,12 +250,25 @@ function Show-Gui {
         }
         $mode = 'A'
         if ($u.RbArabic.Checked) { $mode = 'R' } elseif ($u.RbOther.Checked) { $mode = 'E' }
+        $script:cancelRequested = $false
         $u.BtnScan.Enabled = $false
+        $u.BtnCancel.Enabled = $true
         $u.Lv.Items.Clear()
         $u.LblStatus.Text = 'Reading the folder...'
+        $u.ProgressBar.Value = 0
+        $u.ProgressBar.Maximum = 100
         [Windows.Forms.Application]::DoEvents()
+        $onProg = {
+            param($done, $total)
+            if ($total -gt 0) {
+                if ($u.ProgressBar.Maximum -ne $total) { $u.ProgressBar.Maximum = $total }
+                $u.ProgressBar.Value = [math]::Min($done, $u.ProgressBar.Maximum)
+            }
+            [Windows.Forms.Application]::DoEvents()
+        }
+        $cancelCheck = { [bool]$script:cancelRequested }
         try {
-            $scan = Get-ScanResult $path $mode
+            $scan = Get-ScanResult $path $mode $onProg $cancelCheck
             $script:lastScan = $scan
             foreach ($item in $scan.Plan) {
                 $extra = ''
@@ -229,6 +285,8 @@ function Show-Gui {
                 [void]$u.Lv.Items.Add($row)
             }
             $u.LblInfo.Text = "Folder: $($scan.Path)`r`nVideos read: $($scan.Videos)   |   Skipped by filter: $($scan.Skipped)   |   Folders: $($scan.Folders)   |   Subtitle files: $($scan.SubFiles) (will move: $($scan.SubWillMove))"
+            Set-LastFolder $scan.Path
+            try { Save-Settings } catch {}
             $newCount = @($scan.Plan | Where-Object { $_.IsNew }).Count
             $newText = ''
             if ($newCount -gt 0) { $newText = " $newCount new folder(s) will be made." }
@@ -241,10 +299,15 @@ function Show-Gui {
             }
         } catch {
             $u.LblInfo.Text = ''
-            $u.LblStatus.Text = 'Could not read the folder.'
-            [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            if ($_.Exception.Message -match 'cancelled') {
+                $u.LblStatus.Text = 'Scan cancelled. Nothing moved.'
+            } else {
+                $u.LblStatus.Text = 'Could not read the folder.'
+                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            }
         } finally {
             $u.BtnScan.Enabled = $true
+            $u.BtnCancel.Enabled = $false
         }
     }
 
@@ -302,7 +365,8 @@ function Show-Gui {
         $dlg.Dispose()
     }
 
-    $onMove = {
+    $makeMove = {
+        param($dryRun)
         $u = $script:ui
         if (-not $script:lastScan) {
             [Windows.Forms.MessageBox]::Show('Press Scan first.', 'Move Videos', 'OK', 'Information') | Out-Null
@@ -329,26 +393,61 @@ function Show-Gui {
             [Windows.Forms.MessageBox]::Show('No file is ticked.', 'Move Videos', 'OK', 'Information') | Out-Null
             return
         }
+        if ($dryRun) {
+            $script:cancelRequested = $false
+            $cancelCheck = { [bool]$script:cancelRequested }
+            $u.BtnDry.Enabled = $false
+            $u.BtnCancel.Enabled = $true
+            $u.LblStatus.Text = 'Checking without moving...'
+            $u.ProgressBar.Value = 0
+            $u.ProgressBar.Maximum = 100
+            [Windows.Forms.Application]::DoEvents()
+            try {
+                $res = Invoke-Move $chosen $script:lastScan.Path -DryRun $cancelCheck
+                $planned = $res.Ok + $res.ExtraOk
+                $msg = "Dry run: nothing moved.`r`n`r`nPlanned videos: $($res.Ok)   Planned extra files: $($res.ExtraOk)"
+                if ($res.Cancelled) { $msg += "`r`n`r`nCancelled before the end. $planned file(s) were planned before the stop." }
+                if ($res.LogPath) {
+                    $msg += "`r`n`r`nPlan log (DRY lines): $($res.LogPath)"
+                    $script:lastLog = $res.LogPath
+                    $u.BtnLog.Enabled = $true
+                }
+                [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
+            } catch {
+                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            } finally {
+                $u.BtnDry.Enabled = $true
+                $u.BtnCancel.Enabled = $false
+            }
+            return
+        }
         $answer = [Windows.Forms.MessageBox]::Show(
             "Move $($chosen.Count) item(s)?`r`n`r`nThis MOVES the files. There is no automatic undo.`r`nUse the log file to move them back.",
             'Move Videos', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
+        $script:cancelRequested = $false
+        $cancelCheck = { [bool]$script:cancelRequested }
         $u.BtnMove.Enabled = $false
+        $u.BtnCancel.Enabled = $true
         $u.LblStatus.Text = 'Moving...'
+        $u.ProgressBar.Value = 0
+        $u.ProgressBar.Maximum = 100
         [Windows.Forms.Application]::DoEvents()
         try {
-            $res = Invoke-Move $chosen $script:lastScan.Path
+            $res = Invoke-Move $chosen $script:lastScan.Path $false $cancelCheck
             $msg = "Videos moved: $($res.Ok)   Failed: $($res.Fail)`r`nSubtitle/extra files moved: $($res.ExtraOk)   Failed: $($res.ExtraFail)"
+            if ($res.Cancelled) { $msg += "`r`n`r`nCancelled: the files after the stop stay where they are." }
             if ($res.LogPath) {
                 $msg += "`r`n`r`nLog file: $($res.LogPath)"
                 $script:lastLog = $res.LogPath
                 $u.BtnLog.Enabled = $true
             }
             if ($res.Errors.Count -gt 0) {
-                $lines = @($res.Errors | Select-Object -First 8 | ForEach-Object {
-                    if ($_.IsExtra) { "$($_.File): $($_.Message)" } else { "$($_.File): $($_.Message)" }
-                })
-                $msg += "`r`n`r`nProblems:`r`n" + ($lines -join "`r`n")
+                $totalErr = $res.Errors.Count
+                $shown = @($res.Errors | Select-Object -First 8)
+                $lines = @($shown | ForEach-Object { "$($_.File): $($_.Message)" })
+                $msg += "`r`n`r`nProblems ($totalErr total):`r`n" + ($lines -join "`r`n")
+                if ($totalErr -gt $shown.Count) { $msg += "`r`n... and $($totalErr - $shown.Count) more. The full list is in the log." }
             }
             [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
             & $script:ui.Scan
@@ -356,7 +455,14 @@ function Show-Gui {
             [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
         } finally {
             $u.BtnMove.Enabled = $true
+            $u.BtnCancel.Enabled = $false
         }
+    }
+    $onMove = { & $makeMove $false }
+    $onDry = { & $makeMove $true }
+    $onCancel = {
+        $script:cancelRequested = $true
+        if ($script:ui.LblStatus) { $script:ui.LblStatus.Text = 'Cancelling...' }
     }
 
     $onCheckAll = {
@@ -517,6 +623,12 @@ function Show-Gui {
         $btnSave.Font     = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
         $grpSet.Controls.Add($btnSave)
 
+        $btnReset = New-Object Windows.Forms.Button
+        $btnReset.Text     = 'Restore defaults'
+        $btnReset.Size     = New-Object Drawing.Size(150, 32)
+        $btnReset.Location = New-Object Drawing.Point(530, 230)
+        $grpSet.Controls.Add($btnReset)
+
         $lblInfo = New-Object Windows.Forms.Label
         $lblInfo.Text      = Get-SettingsInfoText
         $lblInfo.AutoSize  = $false
@@ -552,9 +664,23 @@ function Show-Gui {
             $script:Config.MoveAllSameName = [bool]$chkSame.Checked
             $script:Config.CreateFolder    = [bool]$chkNew.Checked
             $script:Config.MatchCompanions = [bool]$chkMatch.Checked
+            try { Save-Settings } catch {}
             $lblSaveInfo.Text = 'Saved. The next Scan uses these values.'
         }
         $btnSave.Add_Click($onSave)
+
+        $onReset = {
+            Remove-SettingsFile
+            Reset-ConfigToDefaults
+            $txtScore.Text = [string][int](0.75 * 100)
+            $txtExts.Text = ($script:Config.Exts -join ' ')
+            $txtImg.Text = ($script:Config.ImgExts -join ' ')
+            $chkMatch.Checked = [bool]$script:Config.MatchCompanions
+            $chkSame.Checked = [bool]$script:Config.MoveAllSameName
+            $chkNew.Checked = [bool]$script:Config.CreateFolder
+            $lblSaveInfo.Text = 'Defaults restored. Press Save, then Scan again.'
+        }
+        $btnReset.Add_Click($onReset)
 
         $btnOk = New-Object Windows.Forms.Button
         $btnOk.Text     = 'Close'
@@ -580,6 +706,8 @@ function Show-Gui {
     $btnAll.Add_Click($onCheckAll)
     $btnNone.Add_Click($onCheckNone)
     $btnLog.Add_Click($onOpenLog)
+    $btnDry.Add_Click($onDry)
+    $btnCancel.Add_Click($onCancel)
     $btnSettings.Add_Click($onSettings)
     $btnClose.Add_Click($onClose)
     $form.AcceptButton = $btnScan

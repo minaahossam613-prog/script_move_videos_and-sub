@@ -34,6 +34,11 @@ if ($gui) {
     return
 }
 
+# Plan 3.7: the text mode can run a dry run too: -DryRun, or the env value the
+# user sets before the start, prints the plan and writes DRY lines, moving nothing.
+$dryRun = ($env:MV_DRYRUN -eq '1')
+try { if ($PSBoundParameters.ContainsKey('DryRun')) { $dryRun = [bool]$PSBoundParameters['DryRun'] } } catch {}
+
 # the text mode needs the banner size before the first screen
 Initialize-Banner
 
@@ -52,7 +57,12 @@ if ($k.Key -eq 'R') { $mode = 'R' } elseif ($k.Key -eq 'E') { $mode = 'E' }
 
 # ================= Step 2: scan =================
 $Path = $env:BATDIR
+Load-Settings
+$lastFolderTxt = Get-LastFolder
+if ($lastFolderTxt -and (Test-Path -LiteralPath $lastFolderTxt -PathType Container)) { $Path = $lastFolderTxt }
 $scan = Get-ScanResult $Path $mode
+Set-LastFolder $scan.Path
+try { Save-Settings } catch {}
 $Path      = $scan.Path
 $modeName  = $scan.ModeName
 $plan      = @($scan.Plan)
@@ -174,16 +184,24 @@ else {
 # ================= Step 5: move =================
 if ($toMove.Count -gt 0) {
     Write-Host ""
-    $res = Invoke-Move $toMove $Path
-    foreach ($err in $res.Errors) {
-        if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
-        else {
-            Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
-            if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+    if ($dryRun) {
+        $res = Invoke-Move $toMove $Path -DryRun
+        Write-Host "Dry run: nothing moved. Planned videos: $($res.Ok)   Planned subtitle/extra files: $($res.ExtraOk)" -ForegroundColor Green
+        if ($res.LogPath) { Write-Host "Plan log (DRY lines): $($res.LogPath)" -ForegroundColor DarkGray }
+    } else {
+        $res = Invoke-Move $toMove $Path
+        foreach ($err in $res.Errors) {
+            if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
+            else {
+                Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
+                if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+            }
         }
+        $errTotal = $res.Errors.Count
+        if ($errTotal -gt 0) { Write-Host "Errors total: $errTotal (the full list is in the log)" -ForegroundColor Red }
+        Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
+        if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
     }
-    Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
-    if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
 }
 elseif ($plan.Count -gt 0) {
     Write-Host "`nCancelled."
