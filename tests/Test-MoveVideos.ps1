@@ -206,8 +206,8 @@ $r = Invoke-Case $d "`n`n`n"
 Check 'shows "Nothing to move"' ($r.Text -match 'Nothing to move') $r.Text
 Check '.ts file stayed' (Test-Path -LiteralPath (Join-Path $d 'Clip.ts'))
 $psText = [IO.File]::ReadAllText($ps1Path)
-Check 'script default list has no .ts' (-not ($psText -match "(?m)^\`$exts[^\r\n]*'\.ts'")) 'the $exts line still lists .ts'
-Check 'threshold in the script is 0.75' ($psText -match '(?m)^\$Threshold = 0\.75') 'threshold line not found'
+Check 'script default list has no .ts' (-not ($psText -match "(?m)^\s*Exts\s*=[^\r\n]*'\.ts'")) 'the Exts line still lists .ts'
+Check 'threshold in the script is 0.75' ($psText -match '(?m)^\s*Threshold\s+= 0\.75') 'threshold line not found'
 
 # ---------------------------------------------------------------- 8. duplicate name in the target folder
 Write-Host '8. duplicate name is reported and logged as FAILED' -ForegroundColor Cyan

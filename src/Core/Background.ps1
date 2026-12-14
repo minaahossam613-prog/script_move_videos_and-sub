@@ -27,7 +27,8 @@ $script:CoreFunctionNames = @(
     'Normalize-Text', 'Get-Tokens', 'Get-ScoreTokens', 'Get-Key', 'Get-FolderName', 'Get-Stems',
     'Get-MatchScore', 'Test-Lang', 'Get-CompanionMatches', 'Get-Companions', 'Resolve-CompanionOverlaps',
     'Get-ScanResult',
-    'Get-LongPath', 'New-FolderLong', 'Move-Long', 'Open-Log', 'Start-Log', 'Write-Log', 'Move-LogToFolder', 'Close-Log', 'Invoke-Move',
+    'Get-LongPath', 'New-FolderLong', 'Move-Long', 'New-LogObject', 'Open-Log', 'Start-Log', 'Write-Log', 'Move-LogToFolder', 'Save-Log', 'Close-Log',
+    'New-MoveError', 'Get-MoveErrorCode', 'Invoke-Move',
     'Get-SettingsPath', 'Save-Settings', 'Reset-ConfigToDefaults', 'Load-Settings', 'Get-LastFolder', 'Set-LastFolder', 'Remove-SettingsFile'
 )
 
@@ -71,10 +72,6 @@ function Get-WorkerScriptText {
     [void]$parts.Add('$script:Config = $inputConfig')
     [void]$parts.Add('$env:BATDIR = $inputBatDir')
     [void]$parts.Add('$env:BATFILE = $inputBatFile')
-    [void]$parts.Add('$script:logPath = $null')
-    [void]$parts.Add('$script:logWriter = $null')
-    [void]$parts.Add('$script:logFallbackFolder = $null')
-    [void]$parts.Add('$script:logStarted = $false')
     foreach ($n in $script:CoreFunctionNames) {
         $def = Get-FunctionDefText $n
         if ($def) { [void]$parts.Add($def) }

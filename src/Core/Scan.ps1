@@ -2,14 +2,20 @@
 # Returns one object for the screen mode and for the window, so both behave the same.
 # $OnProgress: scriptblock (done, total) called as the scan goes (plan 3.3).
 # $CancelCheck: scriptblock that returns $true to stop the scan between videos (plan 3.3).
-function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $CancelCheck) {
-    $c = $script:Config
-    $p = $scanPath
-    if ($p -and $p.Length -gt 3) { $p = $p.TrimEnd('\') }
-    if ($p) { $p = [IO.Path]::GetFullPath($p) }
-    if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw "Folder not found: '$p'" }
+# Plan 4.3: $Config and $SelfPath come in as parameters, so a test can call the scan with
+# its own values and no environment. A caller that gives none gets the program settings
+# and the running file, so the old calls still work.
+function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $CancelCheck, $Config, [string]$SelfPath) {
+    $cfg = $Config
+    if (-not $cfg) { $cfg = $script:Config }
+    $selfPath = $SelfPath
+    if (-not $selfPath) { $selfPath = $env:BATFILE }
+    $scanDir = $scanPath
+    if ($scanDir -and $scanDir.Length -gt 3) { $scanDir = $scanDir.TrimEnd('\') }
+    if ($scanDir) { $scanDir = [IO.Path]::GetFullPath($scanDir) }
+    if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) { throw "Folder not found: '$scanDir'" }
 
-    $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
+    $folders   = @(Get-ChildItem -LiteralPath $scanDir -Directory)
     $folderTok = @{}
     # Plan 3.1: an inverted word index. Each word points to the folders that carry it,
     # so a video only scores the folders that share at least one word with it.
@@ -18,21 +24,21 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
     $folderByPath = @{}
     $folderTokSet = @{}
     foreach ($f in $folders) {
-        $ft = @(Get-ScoreTokens $f.Name)
-        $folderTok[$f.FullName] = $ft
+        $folderTokens = @(Get-ScoreTokens $f.Name)
+        $folderTok[$f.FullName] = $folderTokens
         $folderByPath[$f.FullName] = $f
         $set = New-Object 'System.Collections.Generic.HashSet[string]'
-        foreach ($w in $ft) { [void]$set.Add($w) }
+        foreach ($w in $folderTokens) { [void]$set.Add($w) }
         $folderTokSet[$f.FullName] = $set
-        foreach ($w in $ft) {
+        foreach ($w in $folderTokens) {
             if (-not $wordToFolders.ContainsKey($w)) { $wordToFolders[$w] = New-Object 'System.Collections.Generic.HashSet[string]' }
             [void]$wordToFolders[$w].Add($f.FullName)
         }
     }
 
-    $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -contains $_.Extension.ToLower() })
+    $allVideos = @(Get-ChildItem -LiteralPath $scanDir -File | Where-Object { $cfg.Exts -contains $_.Extension.ToLower() })
     $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
-    $others    = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -notcontains $_.Extension.ToLower() -and $_.FullName -ne $env:BATFILE })
+    $others    = @(Get-ChildItem -LiteralPath $scanDir -File | Where-Object { $cfg.Exts -notcontains $_.Extension.ToLower() -and $_.FullName -ne $selfPath })
 
     # Plan 3.1: each other file gets its Keys and its score words once, here at the start.
     # Get-CompanionMatches then reuses them instead of recomputing them for every video.
@@ -88,38 +94,38 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
         $vi++
         if ($CancelCheck -and (& $CancelCheck)) { throw 'Scan cancelled.' }
         if ($OnProgress) { & $OnProgress $vi $videos.Count }
-        $vt = @(Get-ScoreTokens $v.BaseName)
+        $videoTokens = @(Get-ScoreTokens $v.BaseName)
         $best = $null; $bestScore = 0; $bestLen = 0; $tieFolders = @()
         $candidates = New-Object 'System.Collections.Generic.HashSet[string]'
-        foreach ($w in $vt) {
+        foreach ($w in $videoTokens) {
             if ($wordToFolders.ContainsKey($w)) {
                 foreach ($fp in $wordToFolders[$w]) { [void]$candidates.Add($fp) }
             }
         }
         foreach ($f in $folders) {
             if (-not $candidates.Contains($f.FullName)) { continue }
-            $ft = $folderTok[$f.FullName]
-            $score = Get-MatchScore $vt $folderTokSet[$f.FullName]
+            $folderTokens = $folderTok[$f.FullName]
+            $score = Get-MatchScore $videoTokens $folderTokSet[$f.FullName]
             if ($score -eq 0) { continue }
             # On a score tie, prefer the more specific folder (more words in its name)
-            if (-not $best -or $score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
-                $bestScore = $score; $best = $f; $bestLen = $ft.Count; $tieFolders = @($f)
+            if (-not $best -or $score -gt $bestScore -or ($score -eq $bestScore -and $folderTokens.Count -gt $bestLen)) {
+                $bestScore = $score; $best = $f; $bestLen = $folderTokens.Count; $tieFolders = @($f)
             }
-            elseif ($score -eq $bestScore -and $ft.Count -eq $bestLen) {
+            elseif ($score -eq $bestScore -and $folderTokens.Count -eq $bestLen) {
                 # An exact tie (same score and same word count) is kept, not decided silently (plan 2.2)
                 if ($tieFolders -notcontains $f) { $tieFolders += $f }
             }
         }
-        $isTie = ($tieFolders.Count -gt 1 -and $bestScore -ge $c.Threshold)
+        $isTie = ($tieFolders.Count -gt 1 -and $bestScore -ge $cfg.Threshold)
         if ($isTie) {
             $cm = @(Get-CompanionMatches $v $othersInfo)
             $plan += [pscustomobject]@{ Video = $v; Folder = $tieFolders[0]; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $true; TieFolders = @($tieFolders) }
         }
-        elseif ($best -and $bestScore -ge $c.Threshold) {
+        elseif ($best -and $bestScore -ge $cfg.Threshold) {
             $cm = @(Get-CompanionMatches $v $othersInfo)
             $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $false; TieFolders = @() }
         }
-        elseif ($c.CreateFolder) {
+        elseif ($cfg.CreateFolder) {
             # No folder matches: the video gets its own folder, made at move time
             $name = Get-FolderName $v.Name
             $key  = $name.ToLower()
@@ -128,7 +134,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
             if (-not $target) {
                 $same = @($folders | Where-Object { $_.Name -eq $name })
                 if ($same.Count -gt 0) { $target = $same[0] }
-                else { $target = [pscustomobject]@{ Name = $name; FullName = (Join-Path $p $name); IsNew = $true } }
+                else { $target = [pscustomobject]@{ Name = $name; FullName = (Join-Path $scanDir $name); IsNew = $true } }
                 $newFolders[$key] = $target
             }
             $cm = @(Get-CompanionMatches $v $othersInfo)
@@ -148,7 +154,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
     foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
 
     # Plan 2.3: every subtitle extension follows the same orphan rule (.txt/.xml/.json3 included).
-    $orphanExts = @($c.SubExts)
+    $orphanExts = @($cfg.SubExts)
     $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
     $folderIndexKeys = 0
     if ($orphans.Count -gt 0) {
@@ -158,7 +164,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
         foreach ($f in $folders) {
             if ($CancelCheck -and (& $CancelCheck)) { throw 'Scan cancelled.' }
             Get-ChildItem -LiteralPath $f.FullName -File -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $c.Exts -contains $_.Extension.ToLower() } |
+                Where-Object { $cfg.Exts -contains $_.Extension.ToLower() } |
                 ForEach-Object { $k = Get-Key $_.BaseName; if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $_.Directory } }
         }
         foreach ($v in $allVideos) {
@@ -177,7 +183,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
             # No video anywhere: leave the subtitle alone. A subtitle never moves without its video.
             if (-not $dest) { continue }
             # The video is still in the main folder: leave the subtitle beside it.
-            if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
+            if ($dest.FullName.TrimEnd('\') -eq $scanDir.TrimEnd('\')) { continue }
             $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); ExtraExact = @(); IsSub = $true; IsNew = $false; Tie = $false; TieFolders = @() }
             [void]$moving.Add($o.FullName)
         }
@@ -212,13 +218,13 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
     $plan = $cleanPlan
 
     # Subtitle report (shown on screen)
-    $subFiles     = @($others | Where-Object { $c.SubExts -contains $_.Extension.ToLower() })
+    $subFiles     = @($others | Where-Object { $cfg.SubExts -contains $_.Extension.ToLower() })
     $subUnmatched = @($subFiles | Where-Object { -not $moving.Contains($_.FullName) })
     $subWillMove  = $subFiles.Count - $subUnmatched.Count
 
     $modeName = @{ A = 'All languages'; R = 'Arabic only'; E = 'Non-Arabic only' }[$langMode]
     [pscustomobject]@{
-        Path         = $p
+        Path         = $scanDir
         Mode         = $langMode
         ModeName     = $modeName
         Plan         = @($plan)

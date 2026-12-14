@@ -131,15 +131,15 @@ $tmp7 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore_' + [guid]::NewGuid().ToSt
 New-Item -ItemType Directory -Path $tmp7 -Force | Out-Null
 $dest7 = Join-Path $tmp7 'Dest'
 New-Item -ItemType Directory -Path $dest7 -Force | Out-Null
-Start-Log $tmp7
-Write-Log 'probe line'
+$log7 = Start-Log $tmp7
+Write-Log $log7 'probe line'
 $logFiles7 = @(Get-ChildItem -LiteralPath $tmp7 -Filter 'move_log_*.txt' -File)
 $opened7 = ($logFiles7.Count -eq 1)
-Close-Log
+[void](Save-Log $log7)
 $logText7 = ''
 if ($opened7) { $logText7 = [IO.File]::ReadAllText($logFiles7[0].FullName) }
 Check 'log line is on disk after the first write' ($opened7 -and ($logText7 -match 'probe line')) $logText7
-Close-Log
+Close-Log $log7
 $src7 = Join-Path $tmp7 'hello.txt'
 [IO.File]::WriteAllText($src7, 'hello')
 $file7 = New-Object IO.FileInfo $src7
@@ -408,6 +408,73 @@ try {
     Stop-BackgroundWork $h18
     Remove-Item -LiteralPath $tmp17 -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'move progress runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- config defaults in one place (plan 4.1)
+Write-Host '16. Config source has no loose variables' -ForegroundColor Cyan
+$configText = [IO.File]::ReadAllText((Join-Path $root 'Core/Config.ps1'))
+$loose = [regex]::Matches($configText, '(?m)^\$(Threshold|exts|imgExts|subExts|MoveAllSameName|CreateFolder|MatchCompanions|IgnoreQualityTokens|qualityTokens)\b')
+Check 'config file has no loose variable lines' ($loose.Count -eq 0) ("loose=" + $loose.Count)
+Check 'the object still holds every default' (($script:Config.Threshold -eq 0.75) -and (@($script:Config.Exts).Count -eq 8) -and (@($script:Config.SubExts).Count -gt 20) -and (@($script:Config.QualityTokens).Count -gt 5))
+
+# ---------------------------------------------------------------- explicit config and program path (plan 4.3)
+Write-Host '17. Scan takes Config and SelfPath as parameters' -ForegroundColor Cyan
+try {
+    $tmp19 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore19_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp19 'Best Movies') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp19 'Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp19 'Best Movies 2024.srt'), 'x')
+    $myCfg = [pscustomobject]@{
+        Threshold = 0.75; Exts = @('.mkv'); ImgExts = @('.jpg'); SubExts = @('.srt')
+        MoveAllSameName = $false; CreateFolder = $true; MatchCompanions = $true
+        IgnoreQualityTokens = $true; QualityTokens = @('1080p')
+    }
+    $selfFile = Join-Path $tmp19 'Best Movies 2024.srt'
+    $scan19 = Get-ScanResult $tmp19 'A' $null $null $myCfg $selfFile
+    Check 'the passed config decides the video types' ($scan19.Videos -eq 0) "videos=$($scan19.Videos)"
+    Check 'the passed program path leaves the file out' ($scan19.SubFiles -eq 0) "subs=$($scan19.SubFiles)"
+    Check 'the program settings are unchanged' ($script:Config.Exts -contains '.mp4')
+    $scan19b = Get-ScanResult $tmp19 'A'
+    Check 'a call with no values still uses the program settings' ($scan19b.Videos -eq 1 -and $scan19b.SubFiles -eq 1) "videos=$($scan19b.Videos) subs=$($scan19b.SubFiles)"
+    Remove-Item -LiteralPath $tmp19 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'explicit config scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- two moves, two logs (plan 4.2)
+Write-Host '18. Two moves in one session keep two logs' -ForegroundColor Cyan
+try {
+    $tmp20 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore20_' + [guid]::NewGuid().ToString('N'))
+    foreach ($n20 in @('A Movie', 'B Movie')) {
+        New-Item -ItemType Directory -Path (Join-Path $tmp20 $n20) -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $tmp20 "$n20.mp4"), 'x')
+    }
+    $scan20 = Get-ScanResult $tmp20 'A'
+    $plan20 = @($scan20.Plan)
+    $res20a = Invoke-Move @($plan20[0]) $tmp20
+    $res20b = Invoke-Move @($plan20[1]) $tmp20
+    Check 'both moves made a log' ($res20a.LogPath -and $res20b.LogPath -and (Test-Path -LiteralPath $res20a.LogPath) -and (Test-Path -LiteralPath $res20b.LogPath)) "a=$($res20a.LogPath) b=$($res20b.LogPath)"
+    Check 'the two logs are different files' ($res20a.LogPath -ne $res20b.LogPath)
+    $text20a = ''; $text20b = ''
+    if (Test-Path -LiteralPath $res20a.LogPath) { $text20a = [IO.File]::ReadAllText($res20a.LogPath) }
+    if (Test-Path -LiteralPath $res20b.LogPath) { $text20b = [IO.File]::ReadAllText($res20b.LogPath) }
+    Check 'each log holds only its own move' (($text20a -match 'A Movie\.mp4') -and ($text20a -notmatch 'B Movie\.mp4') -and ($text20b -match 'B Movie\.mp4') -and ($text20b -notmatch 'A Movie\.mp4'))
+    Check 'the second log is closed and complete' ($text20b -match 'MOVED')
+    Remove-Item -LiteralPath $tmp20 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'two logs test runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- one error shape (plan 4.5)
+Write-Host '19. Move errors carry File, Message and Code' -ForegroundColor Cyan
+try {
+    $tmp21 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore21_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp21 'A Movie') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp21 'A Movie.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp21 'A Movie/A Movie.mp4'), 'x')
+    $scan21 = Get-ScanResult $tmp21 'A'
+    $res21 = Invoke-Move @($scan21.Plan) $tmp21
+    $e21 = $res21.Errors[0]
+    Check 'a failed move returns one error' ($res21.Fail -eq 1 -and $res21.Errors.Count -eq 1) "fail=$($res21.Fail) errors=$($res21.Errors.Count)"
+    Check 'the error has File, Message and Code' ($e21 -and $e21.File -and $e21.Message -and $e21.Code) "file=$($e21.File) code=$($e21.Code)"
+    Check 'the error code names the kind of failure' ($e21.Code -eq 'EXISTS') "code=$($e21.Code)"
+    Remove-Item -LiteralPath $tmp21 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'error shape test runs' $false $_.Exception.Message }
 
 # ---------------------------------------------------------------- result
 Write-Host ''
