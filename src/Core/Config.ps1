@@ -16,6 +16,11 @@ $MatchCompanions = $true
 $imgExts   = '.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff'
 $subExts   = '.srt','.vtt','.ass','.ssa','.sub','.idx','.sup','.smi','.sami','.sbv','.ttml','.dfxp','.xml','.stl','.usf','.mpl','.jss','.aqt','.rt','.pjs','.lrc','.scc','.cap','.itt','.tt','.ytt','.srv1','.srv2','.srv3','.json3','.txt','.psb','.ssf','.mks','.vtt2'
 
+# Quality tokens and years are left out of the match score (plan 2.1).
+# Set to $false to score them again. The year stays in a new folder name either way.
+$IgnoreQualityTokens = $true
+$qualityTokens = '480p','720p','1080p','2160p','4k','x264','x265','hevc','hdr','webrip','bluray','dvdrip'
+
 # One object holds every value that the scan and the move use.
 # A function reads $script:Config at call time, so a change in the window takes effect at the next Scan.
 $script:Config = [pscustomobject]@{
@@ -26,4 +31,6 @@ $script:Config = [pscustomobject]@{
     SubExts         = @($subExts)
     ImgExts         = @($imgExts)
     MatchCompanions = $MatchCompanions
+    IgnoreQualityTokens = $IgnoreQualityTokens
+    QualityTokens   = @($qualityTokens)
 }

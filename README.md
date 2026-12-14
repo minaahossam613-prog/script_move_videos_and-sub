@@ -98,7 +98,7 @@ The tests cover:
 - a folder path with a space and an apostrophe, for the `.ps1` and for the `.bat`
 - a start from another working directory
 - no `handle is invalid` error when the screen output goes to a file
-- the 83% score for a short folder name, and the reject of a 71% name
+- the 100% score for a short folder name (the year no longer counts), and the reject of a 67% name
 - a subtitle stays when its video stays
 - a subtitle moves alone only into the folder that holds its video
 - `.ts` files are not videos by default

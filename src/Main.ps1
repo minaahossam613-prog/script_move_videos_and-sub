@@ -82,8 +82,31 @@ function Show-Plan([int]$pg) {
         $scoreTag = "[$($p.Score)%]"
         $folderName = $p.Folder.Name
         if ($p.IsNew) { $scoreTag = '[new]'; $folderName = $p.Folder.Name + ' (new folder)' }
+        elseif ($p.Tie) {
+            $scoreTag = '[tie]'
+            $folderName = (@($p.TieFolders) | ForEach-Object { $_.Name }) -join '  /  '
+        }
         Write-Host ("{0,3}. {1} {2}  ->  {3}{4}" -f ($i + 1), $scoreTag, (Cut $p.Video.Name 36), (Cut $folderName 36), $x) -ForegroundColor Yellow
     }
+}
+
+# Plan 2.2: a tied video is never moved silently. The user picks one of its folders,
+# or leaves it (Q). Returns the chosen folder, or $null when the item stays.
+function Choose-TieFolder($item) {
+    Write-Host "`nTie for '$($item.Video.Name)': two folders score the same." -ForegroundColor Yellow
+    $n = 0
+    foreach ($f in $item.TieFolders) {
+        $n++
+        Write-Host ("  [{0}] {1}" -f $n, $f.Name)
+    }
+    Write-Host "  [Q] leave it here"
+    Write-Host "Pick 1-$($item.TieFolders.Count) or Q: " -NoNewline
+    $ans = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
+    if ($ans -match '^[1-9]$') {
+        $idx = [int]$ans - 1
+        if ($idx -lt $item.TieFolders.Count) { return $item.TieFolders[$idx] }
+    }
+    return $null
 }
 
 # ================= Step 4: choose what to move =================
@@ -94,10 +117,15 @@ if ($plan.Count -eq 0) {
 }
 elseif ($plan.Count -eq 1) {
     Show-Plan 0
-    Write-Host "`nMove it? (Y/N): " -NoNewline
-    do { $k = Wait-Key } while ($k.Key -ne 'Y' -and $k.Key -ne 'N')
-    Write-Host $k.Key
-    if ($k.Key -eq 'Y') { $toMove = @($plan[0]) }
+    if ($plan[0].Tie) {
+        $picked = Choose-TieFolder $plan[0]
+        if ($picked) { $plan[0].Folder = $picked; $toMove = @($plan[0]) }
+    } else {
+        Write-Host "`nMove it? (Y/N): " -NoNewline
+        do { $k = Wait-Key } while ($k.Key -ne 'Y' -and $k.Key -ne 'N')
+        Write-Host $k.Key
+        if ($k.Key -eq 'Y') { $toMove = @($plan[0]) }
+    }
 }
 else {
     $pages = [int][math]::Ceiling($plan.Count / $perPage)
@@ -111,14 +139,34 @@ else {
         if ($msg) { Write-Host $msg -ForegroundColor Red; $msg = '' }
         Write-Host "Your choice: " -NoNewline
         $in = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
-        if ($in -eq 'A') { $toMove = $plan; $done = $true }
+        if ($in -eq 'A') {
+            # Tied items still need a pick: ask for each one before anything moves.
+            $toMove = @()
+            foreach ($it in $plan) {
+                if ($it.Tie) {
+                    $picked = Choose-TieFolder $it
+                    if ($picked) { $it.Folder = $picked; $toMove += $it }
+                } else { $toMove += $it }
+            }
+            $done = $true
+        }
         elseif ($in -eq 'Q' -or $in -eq 'N') { $done = $true }
         elseif ($in -eq 'F' -and $pages -gt 1) { $page = ($page + 1) % $pages }
         elseif ($in -eq 'B' -and $pages -gt 1) { $page = ($page - 1 + $pages) % $pages }
         else {
             $sel = Parse-Selection $in $plan.Count
             if ($null -eq $sel) { $msg = "Invalid input. Use numbers from 1 to $($plan.Count), like 1,3 or 2-4." }
-            else { $toMove = @($sel | ForEach-Object { $plan[$_ - 1] }); $done = $true }
+            else {
+                $toMove = @()
+                foreach ($idx in $sel) {
+                    $it = $plan[$idx - 1]
+                    if ($it.Tie) {
+                        $picked = Choose-TieFolder $it
+                        if ($picked) { $it.Folder = $picked; $toMove += $it }
+                    } else { $toMove += $it }
+                }
+                $done = $true
+            }
         }
     }
 }

@@ -12,6 +12,25 @@ function Get-Tokens([string]$s) {
     [regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value } | Select-Object -Unique
 }
 
+# Words for the match score only (plan 2.1). Quality tokens (1080p, x264 ...) and years
+# (1900-2099) are left out when $script:Config.IgnoreQualityTokens is on, so a name like
+# "The.Movie.2024.1080p.x264.mp4" scores like "The Movie". When the setting is off, or
+# when nothing but skipped words remains, the full word list is returned unchanged.
+function Get-ScoreTokens([string]$s) {
+    $t = @(Get-Tokens $s)
+    $c = $script:Config
+    if (-not $c -or -not $c.IgnoreQualityTokens) { return $t }
+    $drop = @($c.QualityTokens)
+    $kept = @($t | Where-Object {
+        $w = $_
+        if ($drop -contains $w) { $false }
+        elseif ($w -match '^\d{4}$') { $n = [int]$w; ($n -lt 1900 -or $n -gt 2099) }
+        else { $true }
+    })
+    if ($kept.Count -eq 0) { return $t }
+    return $kept
+}
+
 # Comparable "key" of a name: normalized words only (ignores punctuation, case, Arabic letter variants)
 function Get-Key([string]$s) {
     ([regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value }) -join ' '

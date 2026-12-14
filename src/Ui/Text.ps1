@@ -18,9 +18,12 @@ with one of the video extensions set on the Settings page.
 
 4. Score each video against each subfolder
 The name is split into words. Arabic letter variants are unified and diacritics are
-removed. The score has two halves: the part of the video words found in the folder,
-and the part of the folder words found in the video. The average is the score.
-The best folder wins. On a tie, the folder with more words wins. A folder below the
+removed. Quality words (1080p, x264, ...) and years (2024) do not count in the score,
+so The.Movie.2024.1080p.x264.mp4 scores like The Movie. The score has two halves: the
+part of the video words found in the folder, and the part of the folder words found in
+the video. The average is the score. The best folder wins. On a score tie, the folder
+with more words wins. On an exact tie (same score and same word count) the program
+asks you to pick one of the folders; nothing moves silently. A folder below the
 minimum score is not used. If no folder reaches the minimum, the video gets a new
 folder named after it. This is the "Make a folder" value on the Settings page.
 

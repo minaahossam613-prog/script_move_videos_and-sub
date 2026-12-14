@@ -107,7 +107,7 @@ New-File $d '[Arabic] Best Movies 2024 [site.com].srt' | Out-Null
 $r = Invoke-Case $d "`nY`n`n`n"
 Check 'exit code 0' ($r.Exit -eq 0) ("exit " + $r.Exit + ' :: ' + $r.Text)
 Check 'no "handle is invalid" error' (-not ($r.Text -match 'handle is invalid')) $r.Text
-Check 'match score is 83% (average of both sides)' ($r.Text -match '\[83%\]') $r.Text
+Check 'match score is 100% (year ignored, plan 2.1)' ($r.Text -match '\[100%\]') $r.Text
 Check 'video moved into the folder' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
 Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
 Check 'image moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.jpg'))
@@ -150,7 +150,7 @@ New-File $d 'Best Movies 2024.mp4' | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies 2024 Extra Clip More Words') | Out-Null
 $r = Invoke-Case $d "`nY`n`n`n"
-Check 'short folder offered at 83%' ($r.Text -match '\[83%\]') $r.Text
+Check 'short folder offered at 100%' ($r.Text -match '\[100%\]') $r.Text
 Check 'long folder not offered' (-not ($r.Text -match 'Extra Clip')) $r.Text
 Check 'video moved into the short folder' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
 Check 'long folder stayed empty' (-not (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024 Extra Clip More Words\Best Movies 2024.mp4')))
@@ -159,7 +159,7 @@ $d = New-Case 'score below threshold'
 New-File $d 'Best Movies 2024.mp4' | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies 2024 Extra Clip More Words') | Out-Null
 $r = Invoke-Case $d "`nY`n`n`n"
-Check 'folder at 71% is not used' (-not (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024 Extra Clip More Words\Best Movies 2024.mp4'))) $r.Text
+Check 'folder at 67% is not used' (-not (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024 Extra Clip More Words\Best Movies 2024.mp4'))) $r.Text
 Check 'a new folder is made below the threshold' (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024\Best Movies 2024.mp4')) $r.Text
 Check 'the screen marks the new folder' ($r.Text -match '\[new\]') $r.Text
 

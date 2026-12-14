@@ -9,7 +9,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
 
     $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
     $folderTok = @{}
-    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-Tokens $f.Name) }
+    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-ScoreTokens $f.Name) }
 
     $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -contains $_.Extension.ToLower() })
     $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
@@ -23,20 +23,29 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     $plan = @(); $noMatch = @()
     $newFolders = @{}   # name (lower case) -> the folder object that the move will create
     foreach ($v in $videos) {
-        $vt = @(Get-Tokens $v.BaseName)
-        $best = $null; $bestScore = 0; $bestLen = 0
+        $vt = @(Get-ScoreTokens $v.BaseName)
+        $best = $null; $bestScore = 0; $bestLen = 0; $tieFolders = @()
         foreach ($f in $folders) {
             $ft = $folderTok[$f.FullName]
             $score = Get-MatchScore $vt $ft
             if ($score -eq 0) { continue }
-            # On a tie, prefer the more specific folder (more words in its name)
-            if ($score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
-                $bestScore = $score; $best = $f; $bestLen = $ft.Count
+            # On a score tie, prefer the more specific folder (more words in its name)
+            if (-not $best -or $score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
+                $bestScore = $score; $best = $f; $bestLen = $ft.Count; $tieFolders = @($f)
+            }
+            elseif ($score -eq $bestScore -and $ft.Count -eq $bestLen) {
+                # An exact tie (same score and same word count) is kept, not decided silently (plan 2.2)
+                if ($tieFolders -notcontains $f) { $tieFolders += $f }
             }
         }
-        if ($best -and $bestScore -ge $c.Threshold) {
+        $isTie = ($tieFolders.Count -gt 1 -and $bestScore -ge $c.Threshold)
+        if ($isTie) {
             $cm = @(Get-CompanionMatches $v $othersInfo)
-            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $v; Folder = $tieFolders[0]; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $true; TieFolders = @($tieFolders) }
+        }
+        elseif ($best -and $bestScore -ge $c.Threshold) {
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $false; TieFolders = @() }
         }
         elseif ($c.CreateFolder) {
             # No folder matches: the video gets its own folder, made at move time
@@ -51,7 +60,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
                 $newFolders[$key] = $target
             }
             $cm = @(Get-CompanionMatches $v $othersInfo)
-            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = [bool]$target.IsNew }
+            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = [bool]$target.IsNew; Tie = $false; TieFolders = @() }
         }
         else {
             $noMatch += $v.Name
@@ -65,7 +74,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     $moving = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
 
-    $orphanExts = @($c.SubExts | Where-Object { $_ -ne '.txt' -and $_ -ne '.xml' -and $_ -ne '.json3' })
+    # Plan 2.3: every subtitle extension follows the same orphan rule (.txt/.xml/.json3 included).
+    $orphanExts = @($c.SubExts)
     $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
     if ($orphans.Count -gt 0) {
         # every video that is already in place: name -> the exact directory that holds it (main folder included)
@@ -90,10 +100,38 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             if (-not $dest) { continue }
             # The video is still in the main folder: leave the subtitle beside it.
             if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
-            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); IsSub = $true; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); ExtraExact = @(); IsSub = $true; IsNew = $false; Tie = $false; TieFolders = @() }
             [void]$moving.Add($o.FullName)
         }
     }
+
+    # Plan 2.4: no file may appear twice in the whole plan. A duplicate is dropped and
+    # counted in Skipped, with the reason kept in SkippedReasons for the screen.
+    $skippedReasons = @()
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]'
+    $cleanPlan = @()
+    foreach ($item in $plan) {
+        if (-not $seenPaths.Add($item.Video.FullName)) {
+            $skipped++
+            $skippedReasons += "$($item.Video.Name): already in the plan (duplicate)"
+            continue
+        }
+        $cleanExtras = @(); $cleanScores = @(); $cleanExact = @()
+        for ($i = 0; $i -lt @($item.Extra).Count; $i++) {
+            $e = $item.Extra[$i]
+            if ($seenPaths.Add($e.FullName)) {
+                $cleanExtras += $e
+                $cleanScores += $item.ExtraScores[$i]
+                $cleanExact  += $item.ExtraExact[$i]
+            } else {
+                $skipped++
+                $skippedReasons += "$($e.Name): already in the plan (duplicate)"
+            }
+        }
+        $item.Extra = $cleanExtras; $item.ExtraScores = $cleanScores; $item.ExtraExact = $cleanExact
+        $cleanPlan += $item
+    }
+    $plan = $cleanPlan
 
     # Subtitle report (shown on screen)
     $subFiles     = @($others | Where-Object { $c.SubExts -contains $_.Extension.ToLower() })
@@ -109,6 +147,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
         NoMatch      = @($noMatch)
         Videos       = $videos.Count
         Skipped      = $skipped
+        SkippedReasons = @($skippedReasons)
         Folders      = $folders.Count
         SubFiles     = $subFiles.Count
         SubUnmatched = @($subUnmatched)

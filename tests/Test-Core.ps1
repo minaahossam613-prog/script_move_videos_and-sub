@@ -7,6 +7,7 @@ $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
 . (Join-Path $root 'Core/Names.ps1')
 . (Join-Path $root 'Core/Match.ps1')
 . (Join-Path $root 'Core/Move.ps1')
+. (Join-Path $root 'Core/Scan.ps1')
 
 $script:pass = 0
 $script:fail = 0
@@ -106,11 +107,11 @@ $overlapOthers = @(
 function New-PlanItem($videoName, $othersInfo) {
     $video = New-Object IO.FileInfo $videoName
     $cm = @(Get-CompanionMatches $video $othersInfo)
-    [pscustomobject]@{ Video = $video; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }) }
+    [pscustomobject]@{ Video = $video; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }) }
 }
 $plan11 = @(New-PlanItem 'Best Movies.mp4' $overlapOthers; New-PlanItem 'Best Movies 2024.mp4' $overlapOthers)
 Resolve-CompanionOverlaps $plan11
-Check 'the subtitle stays with its exact-name video' ($plan11[1].Extra.Count -eq 1) "v1=$($plan11[0].Extra.Count) v2=$($plan11[1].Extra.Count)"
+Check 'the subtitle stays with its exact-name video' ($plan11[1].Extra.Count -eq 1 -and $plan11[1].ExtraExact[0] -eq $true) "v1=$($plan11[0].Extra.Count) v2=$($plan11[1].Extra.Count)"
 Check 'the subtitle leaves the weaker video' ($plan11[0].Extra.Count -eq 0)
 $tiePlan = @(New-PlanItem 'Best Movies.mp4' $overlapOthers; (New-PlanItem 'Best Movies.mp4' $overlapOthers))
 Resolve-CompanionOverlaps $tiePlan
@@ -150,6 +151,84 @@ $file7b = New-Object IO.FileInfo $src7b
 Move-Long $file7b $folder7 $file7b.Length
 Check 'correct size moves and is at the destination' (Test-Path -LiteralPath (Join-Path $dest7 'world.txt'))
 Remove-Item -LiteralPath $tmp7 -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- quality tokens and orphan rules (plan 2.1, 2.3)
+Write-Host '8. Quality tokens, years and score tokens' -ForegroundColor Cyan
+Check 'quality words and year drop out of the score' (@(Get-ScoreTokens 'The.Movie.2024.1080p.x264') -join '|' -eq 'the|movie')
+Check 'plain name scores 1 against itself' ((Get-MatchScore @(Get-ScoreTokens 'The Movie') @(Get-ScoreTokens 'The Movie')) -eq 1)
+Check 'quality name scores 1 against the plain folder' ((Get-MatchScore @(Get-ScoreTokens 'The.Movie.2024.1080p.x264') @(Get-ScoreTokens 'The Movie')) -eq 1)
+Check 'year stays in the new folder name' ((Get-FolderName 'The.Movie.2024.1080p.x264.mp4') -eq 'The Movie 2024 1080p x264')
+Check 'a bare year keeps its score words' (@(Get-ScoreTokens '2024') -join '|' -eq '2024')
+$script:Config.IgnoreQualityTokens = $false
+Check 'off switch brings the words back' (@(Get-ScoreTokens 'The.Movie.2024.1080p.x264') -join '|' -eq 'the|movie|2024|1080p|x264')
+$script:Config.IgnoreQualityTokens = $true
+$savedThreshold = $script:Config.Threshold
+$script:Config.Threshold = 0.99
+$qtScan = $null
+try {
+    $tmp8 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore8_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp8 'The Movie') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp8 'The.Movie.2024.1080p.x264.mp4'), 'x')
+    $qtScan = Get-ScanResult $tmp8 'A'
+    Check 'quality name matches its folder at 99 percent' (@($qtScan.Plan | Where-Object { $_.Video.Name -eq 'The.Movie.2024.1080p.x264.mp4' -and $_.Folder.Name -eq 'The Movie' -and $_.Score -eq 100 }).Count -eq 1)
+    Remove-Item -LiteralPath $tmp8 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'quality scan runs' $false $_.Exception.Message }
+$script:Config.Threshold = $savedThreshold
+
+# ---------------------------------------------------------------- orphan subtitle extensions (plan 2.3)
+Write-Host '9. Orphan subtitle extensions' -ForegroundColor Cyan
+try {
+    $tmp9 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore9_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp9 'Best Movies') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp9 'Best Movies/Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp9 'Best Movies 2024.txt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp9 'Best Movies 2024.xml'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp9 'Best Movies 2024.json3'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp9 'Best Movies 2024.srt'), 'x')
+    $scan9 = Get-ScanResult $tmp9 'A'
+    $names9 = @($scan9.Plan | Where-Object { $_.IsSub } | ForEach-Object { $_.Video.Name })
+    Check 'orphan .txt moves like .srt' ($names9 -contains 'Best Movies 2024.txt') ($names9 -join ', ')
+    Check 'orphan .xml moves like .srt' ($names9 -contains 'Best Movies 2024.xml') ($names9 -join ', ')
+    Check 'orphan .json3 moves like .srt' ($names9 -contains 'Best Movies 2024.json3') ($names9 -join ', ')
+    Check 'orphan .srt still moves' ($names9 -contains 'Best Movies 2024.srt') ($names9 -join ', ')
+    Remove-Item -LiteralPath $tmp9 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'orphan scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- exact tie between folders (plan 2.2)
+Write-Host '10. Exact tie between folders' -ForegroundColor Cyan
+try {
+    $tmp10 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore10_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp10 'Best Movies') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $tmp10 'Movies Best') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp10 'Best Movies 2024.mp4'), 'x')
+    $scan10 = Get-ScanResult $tmp10 'A'
+    $tie10 = @($scan10.Plan | Where-Object { $_.Video.Name -eq 'Best Movies 2024.mp4' })
+    Check 'tied video is marked Tie' ($tie10.Count -eq 1 -and $tie10[0].Tie -eq $true) "count=$($tie10.Count)"
+    $tieNames = @()
+    if ($tie10.Count -eq 1) { $tieNames = @($tie10[0].TieFolders | ForEach-Object { $_.Name }) }
+    Check 'both tied folders are kept' (($tieNames -contains 'Best Movies') -and ($tieNames -contains 'Movies Best')) ($tieNames -join ', ')
+    Remove-Item -LiteralPath $tmp10 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'tie scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- no file twice in one plan (plan 2.4)
+Write-Host '11. No file twice in one plan' -ForegroundColor Cyan
+try {
+    $tmp11 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore11_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp11 'Best Movies') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp11 'Best Movies/Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp11 'Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp11 'Best Movies 2024.srt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp11 'Best Movies 2024.txt'), 'x')
+    $scan11 = Get-ScanResult $tmp11 'A'
+    $seen11 = @{}; $dup11 = $false
+    foreach ($item in $scan11.Plan) {
+        foreach ($f in @($item.Video) + @($item.Extra)) {
+            if ($seen11.ContainsKey($f.FullName)) { $dup11 = $true } else { $seen11[$f.FullName] = $true }
+        }
+    }
+    Check 'no path appears twice in the plan' (-not $dup11)
+    Remove-Item -LiteralPath $tmp11 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'duplicate scan runs' $false $_.Exception.Message }
 
 # ---------------------------------------------------------------- result
 Write-Host ''

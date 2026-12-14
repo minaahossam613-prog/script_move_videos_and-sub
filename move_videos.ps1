@@ -52,6 +52,11 @@ $MatchCompanions = $true
 $imgExts   = '.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff'
 $subExts   = '.srt','.vtt','.ass','.ssa','.sub','.idx','.sup','.smi','.sami','.sbv','.ttml','.dfxp','.xml','.stl','.usf','.mpl','.jss','.aqt','.rt','.pjs','.lrc','.scc','.cap','.itt','.tt','.ytt','.srv1','.srv2','.srv3','.json3','.txt','.psb','.ssf','.mks','.vtt2'
 
+# Quality tokens and years are left out of the match score (plan 2.1).
+# Set to $false to score them again. The year stays in a new folder name either way.
+$IgnoreQualityTokens = $true
+$qualityTokens = '480p','720p','1080p','2160p','4k','x264','x265','hevc','hdr','webrip','bluray','dvdrip'
+
 # One object holds every value that the scan and the move use.
 # A function reads $script:Config at call time, so a change in the window takes effect at the next Scan.
 $script:Config = [pscustomobject]@{
@@ -62,6 +67,8 @@ $script:Config = [pscustomobject]@{
     SubExts         = @($subExts)
     ImgExts         = @($imgExts)
     MatchCompanions = $MatchCompanions
+    IgnoreQualityTokens = $IgnoreQualityTokens
+    QualityTokens   = @($qualityTokens)
 }
 
 # Unifies Arabic letter variants and removes diacritics (uses \u codes so the file encoding never matters)
@@ -76,6 +83,25 @@ function Normalize-Text([string]$s) {
 
 function Get-Tokens([string]$s) {
     [regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value } | Select-Object -Unique
+}
+
+# Words for the match score only (plan 2.1). Quality tokens (1080p, x264 ...) and years
+# (1900-2099) are left out when $script:Config.IgnoreQualityTokens is on, so a name like
+# "The.Movie.2024.1080p.x264.mp4" scores like "The Movie". When the setting is off, or
+# when nothing but skipped words remains, the full word list is returned unchanged.
+function Get-ScoreTokens([string]$s) {
+    $t = @(Get-Tokens $s)
+    $c = $script:Config
+    if (-not $c -or -not $c.IgnoreQualityTokens) { return $t }
+    $drop = @($c.QualityTokens)
+    $kept = @($t | Where-Object {
+        $w = $_
+        if ($drop -contains $w) { $false }
+        elseif ($w -match '^\d{4}$') { $n = [int]$w; ($n -lt 1900 -or $n -gt 2099) }
+        else { $true }
+    })
+    if ($kept.Count -eq 0) { return $t }
+    return $kept
 }
 
 # Comparable "key" of a name: normalized words only (ignores punctuation, case, Arabic letter variants)
@@ -151,22 +177,23 @@ function Get-CompanionMatches($video, $othersInfo) {
     $c = $script:Config
     $key = Get-Key $video.BaseName
     if (-not $key) { return @() }
-    $vt = @(Get-Tokens $video.BaseName)
+    $vt = @(Get-ScoreTokens $video.BaseName)
     @($othersInfo | ForEach-Object {
         $ext = $_.File.Extension.ToLower()
         if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return }
         $score = 0.0
-        if ($_.Keys -contains $key) { $score = 1.0 }
+        $exact = $false
+        if ($_.Keys -contains $key) { $score = 1.0; $exact = $true }
         elseif ($c.MatchCompanions) {
             foreach ($k in $_.Keys) {
                 if (-not $k) { continue }
-                $s = Get-MatchScore $vt @(Get-Tokens $k)
+                $s = Get-MatchScore $vt @(Get-ScoreTokens $k)
                 if ($s -gt $score) { $score = $s }
             }
             if ($score -lt $c.Threshold) { return }
         }
         else { return }
-        [pscustomobject]@{ File = $_.File; Score = $score }
+        [pscustomobject]@{ File = $_.File; Score = $score; Exact = $exact }
     })
 }
 
@@ -176,33 +203,47 @@ function Get-Companions($video, $othersInfo) {
 }
 
 # Gives each companion file to at most one video (plan 1.1): the highest name score wins;
-# on a tie the file goes to nobody. $plan items carry .Extra and .ExtraScores (parallel arrays).
+# on a tie the file goes to nobody. An exact-name match beats a score match on a tie
+# (plan 2.1 made the years drop out of the score, so both can be 1.0).
+# $plan items carry .Extra, .ExtraScores and .ExtraExact (parallel arrays).
 function Resolve-CompanionOverlaps($plan) {
-    $best = @{}   # file path -> @{ Plan = item; Score = s; Tie = bool }
+    $best = @{}   # file path -> @{ Item; Score; Exact; Tie }
     foreach ($item in $plan) {
         if (-not $item.Extra -or $item.Extra.Count -eq 0) { continue }
         for ($i = 0; $i -lt $item.Extra.Count; $i++) {
-            $path = $item.Extra[$i].FullName
+            $path  = $item.Extra[$i].FullName
             $score = $item.ExtraScores[$i]
+            $exact = $false
+            if ($item.PSObject.Properties.Name -contains 'ExtraExact' -and $item.ExtraExact -and $i -lt @($item.ExtraExact).Count) { $exact = [bool]$item.ExtraExact[$i] }
             if (-not $best.ContainsKey($path)) {
-                $best[$path] = @{ Item = $item; Score = $score; Tie = $false }
+                $best[$path] = @{ Item = $item; Score = $score; Exact = $exact; Tie = $false }
             } elseif ($score -gt $best[$path].Score) {
-                $best[$path].Item = $item; $best[$path].Score = $score; $best[$path].Tie = $false
+                $best[$path].Item = $item; $best[$path].Score = $score; $best[$path].Exact = $exact; $best[$path].Tie = $false
             } elseif ($score -eq $best[$path].Score) {
-                $best[$path].Tie = $true
+                if ($exact -and -not $best[$path].Exact) {
+                    $best[$path].Item = $item; $best[$path].Exact = $true; $best[$path].Tie = $false
+                } elseif ($best[$path].Exact -and -not $exact) {
+                    $best[$path].Tie = $false
+                } else {
+                    $best[$path].Tie = $true
+                }
             }
         }
     }
     foreach ($item in $plan) {
         if (-not $item.Extra -or $item.Extra.Count -eq 0) { continue }
-        $keepFiles = @(); $keepScores = @()
+        $keepFiles = @(); $keepScores = @(); $keepExact = @()
         for ($i = 0; $i -lt $item.Extra.Count; $i++) {
             $rec = $best[$item.Extra[$i].FullName]
             if (-not $rec.Tie -and [object]::ReferenceEquals($rec.Item, $item)) {
                 $keepFiles += $item.Extra[$i]; $keepScores += $item.ExtraScores[$i]
+                $e = $false
+                if ($item.PSObject.Properties.Name -contains 'ExtraExact' -and $item.ExtraExact -and $i -lt @($item.ExtraExact).Count) { $e = [bool]$item.ExtraExact[$i] }
+                $keepExact += $e
             }
         }
         $item.Extra = $keepFiles; $item.ExtraScores = $keepScores
+        if ($item.PSObject.Properties.Name -contains 'ExtraExact') { $item.ExtraExact = $keepExact }
     }
 }
 
@@ -217,7 +258,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
 
     $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
     $folderTok = @{}
-    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-Tokens $f.Name) }
+    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-ScoreTokens $f.Name) }
 
     $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -contains $_.Extension.ToLower() })
     $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
@@ -231,20 +272,29 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     $plan = @(); $noMatch = @()
     $newFolders = @{}   # name (lower case) -> the folder object that the move will create
     foreach ($v in $videos) {
-        $vt = @(Get-Tokens $v.BaseName)
-        $best = $null; $bestScore = 0; $bestLen = 0
+        $vt = @(Get-ScoreTokens $v.BaseName)
+        $best = $null; $bestScore = 0; $bestLen = 0; $tieFolders = @()
         foreach ($f in $folders) {
             $ft = $folderTok[$f.FullName]
             $score = Get-MatchScore $vt $ft
             if ($score -eq 0) { continue }
-            # On a tie, prefer the more specific folder (more words in its name)
-            if ($score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
-                $bestScore = $score; $best = $f; $bestLen = $ft.Count
+            # On a score tie, prefer the more specific folder (more words in its name)
+            if (-not $best -or $score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
+                $bestScore = $score; $best = $f; $bestLen = $ft.Count; $tieFolders = @($f)
+            }
+            elseif ($score -eq $bestScore -and $ft.Count -eq $bestLen) {
+                # An exact tie (same score and same word count) is kept, not decided silently (plan 2.2)
+                if ($tieFolders -notcontains $f) { $tieFolders += $f }
             }
         }
-        if ($best -and $bestScore -ge $c.Threshold) {
+        $isTie = ($tieFolders.Count -gt 1 -and $bestScore -ge $c.Threshold)
+        if ($isTie) {
             $cm = @(Get-CompanionMatches $v $othersInfo)
-            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $v; Folder = $tieFolders[0]; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $true; TieFolders = @($tieFolders) }
+        }
+        elseif ($best -and $bestScore -ge $c.Threshold) {
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = $false; Tie = $false; TieFolders = @() }
         }
         elseif ($c.CreateFolder) {
             # No folder matches: the video gets its own folder, made at move time
@@ -259,7 +309,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
                 $newFolders[$key] = $target
             }
             $cm = @(Get-CompanionMatches $v $othersInfo)
-            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = [bool]$target.IsNew }
+            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); ExtraExact = @($cm | ForEach-Object { [bool]$_.Exact }); IsSub = $false; IsNew = [bool]$target.IsNew; Tie = $false; TieFolders = @() }
         }
         else {
             $noMatch += $v.Name
@@ -273,7 +323,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     $moving = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
 
-    $orphanExts = @($c.SubExts | Where-Object { $_ -ne '.txt' -and $_ -ne '.xml' -and $_ -ne '.json3' })
+    # Plan 2.3: every subtitle extension follows the same orphan rule (.txt/.xml/.json3 included).
+    $orphanExts = @($c.SubExts)
     $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
     if ($orphans.Count -gt 0) {
         # every video that is already in place: name -> the exact directory that holds it (main folder included)
@@ -298,10 +349,38 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             if (-not $dest) { continue }
             # The video is still in the main folder: leave the subtitle beside it.
             if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
-            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); IsSub = $true; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); ExtraExact = @(); IsSub = $true; IsNew = $false; Tie = $false; TieFolders = @() }
             [void]$moving.Add($o.FullName)
         }
     }
+
+    # Plan 2.4: no file may appear twice in the whole plan. A duplicate is dropped and
+    # counted in Skipped, with the reason kept in SkippedReasons for the screen.
+    $skippedReasons = @()
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]'
+    $cleanPlan = @()
+    foreach ($item in $plan) {
+        if (-not $seenPaths.Add($item.Video.FullName)) {
+            $skipped++
+            $skippedReasons += "$($item.Video.Name): already in the plan (duplicate)"
+            continue
+        }
+        $cleanExtras = @(); $cleanScores = @(); $cleanExact = @()
+        for ($i = 0; $i -lt @($item.Extra).Count; $i++) {
+            $e = $item.Extra[$i]
+            if ($seenPaths.Add($e.FullName)) {
+                $cleanExtras += $e
+                $cleanScores += $item.ExtraScores[$i]
+                $cleanExact  += $item.ExtraExact[$i]
+            } else {
+                $skipped++
+                $skippedReasons += "$($e.Name): already in the plan (duplicate)"
+            }
+        }
+        $item.Extra = $cleanExtras; $item.ExtraScores = $cleanScores; $item.ExtraExact = $cleanExact
+        $cleanPlan += $item
+    }
+    $plan = $cleanPlan
 
     # Subtitle report (shown on screen)
     $subFiles     = @($others | Where-Object { $c.SubExts -contains $_.Extension.ToLower() })
@@ -317,6 +396,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
         NoMatch      = @($noMatch)
         Videos       = $videos.Count
         Skipped      = $skipped
+        SkippedReasons = @($skippedReasons)
         Folders      = $folders.Count
         SubFiles     = $subFiles.Count
         SubUnmatched = @($subUnmatched)
@@ -531,9 +611,12 @@ with one of the video extensions set on the Settings page.
 
 4. Score each video against each subfolder
 The name is split into words. Arabic letter variants are unified and diacritics are
-removed. The score has two halves: the part of the video words found in the folder,
-and the part of the folder words found in the video. The average is the score.
-The best folder wins. On a tie, the folder with more words wins. A folder below the
+removed. Quality words (1080p, x264, ...) and years (2024) do not count in the score,
+so The.Movie.2024.1080p.x264.mp4 scores like The Movie. The score has two halves: the
+part of the video words found in the folder, and the part of the folder words found in
+the video. The average is the score. The best folder wins. On a score tie, the folder
+with more words wins. On an exact tie (same score and same word count) the program
+asks you to pick one of the folders; nothing moves silently. A folder below the
 minimum score is not used. If no folder reaches the minimum, the video gets a new
 folder named after it. This is the "Make a folder" value on the Settings page.
 
@@ -834,6 +917,15 @@ function Show-Gui {
     [void]$lv.Columns.Add('Score', 70)
     [void]$lv.Columns.Add('Extra', 80)
     $ui.Lv = $lv
+    $lv.Add_MouseClick({
+        param($sender, $e)
+        if ($e.Button -ne 'Left') { return }
+        if ($e.X -lt 28) { return }   # the tick box: let the user tick or untick without opening the picker
+        $hit = $lv.HitTest($e.Location)
+        if (-not $hit -or -not $hit.Item) { return }
+        $it = $hit.Item.Tag
+        if ($it -and $it.Tie) { & $script:ui.TiePick $hit.Item }
+    })
     $form.Controls.Add($lv)
 
     $lblStatus = New-Object Windows.Forms.Label
@@ -917,6 +1009,7 @@ function Show-Gui {
                 if ($item.IsSub) { $extra = 'sub only' } elseif ($item.Extra.Count -gt 0) { $extra = '+' + $item.Extra.Count }
                 $scoreText = [string]$item.Score + '%'
                 if ($item.IsNew) { $scoreText = 'new' }
+                elseif ($item.Tie) { $scoreText = 'tie' }   # plan 2.2: click the row to pick a folder
                 $row = New-Object Windows.Forms.ListViewItem([string]$item.Video.Name)
                 [void]$row.SubItems.Add([string]$item.Folder.Name)
                 [void]$row.SubItems.Add($scoreText)
@@ -945,6 +1038,47 @@ function Show-Gui {
         }
     }
 
+    $onTiePick = {
+        param($row)
+        $item = $row.Tag
+        if (-not $item.Tie) { return }
+        $names = @($item.TieFolders | ForEach-Object { $_.Name })
+        $dlg = New-Object Windows.Forms.Form
+        $dlg.Text = 'Two folders match. Pick one.'
+        $dlg.StartPosition = 'CenterParent'
+        $dlg.FormBorderStyle = 'FixedDialog'
+        $dlg.MaximizeBox = $false
+        $dlg.MinimizeBox = $false
+        $dlg.ClientSize = New-Object Drawing.Size(420, 110)
+        $dlg.Font = $script:ui.Form.Font
+        $lst = New-Object Windows.Forms.ListBox
+        $lst.Location = New-Object Drawing.Point(12, 12)
+        $lst.Size = New-Object Drawing.Size(396, 52)
+        foreach ($n in $names) { [void]$lst.Items.Add($n) }
+        $lst.SelectedIndex = 0
+        $dlg.Controls.Add($lst)
+        $btnOk = New-Object Windows.Forms.Button
+        $btnOk.Text = 'Pick this folder'
+        $btnOk.Size = New-Object Drawing.Size(140, 30)
+        $btnOk.Location = New-Object Drawing.Point(12, 72)
+        $dlg.Controls.Add($btnOk)
+        $script:tiePicked = $null
+        $btnOk.Add_Click({
+            if ($lst.SelectedIndex -ge 0) { $script:tiePicked = $item.TieFolders[$lst.SelectedIndex] }
+            $dlg.DialogResult = 'OK'
+            $dlg.Close()
+        })
+        $lst.Add_DoubleClick({ if ($lst.SelectedIndex -ge 0) { $script:tiePicked = $item.TieFolders[$lst.SelectedIndex] }; $dlg.DialogResult = 'OK'; $dlg.Close() })
+        [void]$dlg.ShowDialog($script:ui.Form)
+        $dlg.Dispose()
+        if ($script:tiePicked) {
+            $item.Folder = $script:tiePicked
+            $item.Tie = $false
+            $item.TieFolders = @()
+            $row.SubItems[1].Text = [string]$item.Folder.Name
+            $row.SubItems[2].Text = [string]$item.Score + '%'
+        }
+    }
     $onBrowse = {
         $u = $script:ui
         $dlg = New-Object Windows.Forms.FolderBrowserDialog
@@ -965,7 +1099,22 @@ function Show-Gui {
             return
         }
         $chosen = @()
-        foreach ($row in $u.Lv.Items) { if ($row.Checked) { $chosen += $row.Tag } }
+        $tiedRows = @()
+        foreach ($row in $u.Lv.Items) {
+            if (-not $row.Checked) { continue }
+            if ($row.Tag.Tie) { $tiedRows += $row } else { $chosen += $row.Tag }
+        }
+        if ($tiedRows.Count -gt 0) {
+            # Ask for a folder for each tied row before anything moves. The user can also cancel.
+            foreach ($tiedRow in $tiedRows) {
+                & $script:ui.TiePick $tiedRow
+                if ($tiedRow.Tag.Tie) {
+                    # still tied: the user closed the picker without a pick, so stop and move nothing
+                    return
+                }
+                $chosen += $tiedRow.Tag
+            }
+        }
         if ($chosen.Count -eq 0) {
             [Windows.Forms.MessageBox]::Show('No file is ticked.', 'Move Videos', 'OK', 'Information') | Out-Null
             return
@@ -1214,6 +1363,7 @@ function Show-Gui {
     }
 
     $ui.Scan = $onScan
+    $ui.TiePick = $onTiePick
     $btnScan.Add_Click($onScan)
     $btnBrowse.Add_Click($onBrowse)
     $btnMove.Add_Click($onMove)
@@ -1312,8 +1462,31 @@ function Show-Plan([int]$pg) {
         $scoreTag = "[$($p.Score)%]"
         $folderName = $p.Folder.Name
         if ($p.IsNew) { $scoreTag = '[new]'; $folderName = $p.Folder.Name + ' (new folder)' }
+        elseif ($p.Tie) {
+            $scoreTag = '[tie]'
+            $folderName = (@($p.TieFolders) | ForEach-Object { $_.Name }) -join '  /  '
+        }
         Write-Host ("{0,3}. {1} {2}  ->  {3}{4}" -f ($i + 1), $scoreTag, (Cut $p.Video.Name 36), (Cut $folderName 36), $x) -ForegroundColor Yellow
     }
+}
+
+# Plan 2.2: a tied video is never moved silently. The user picks one of its folders,
+# or leaves it (Q). Returns the chosen folder, or $null when the item stays.
+function Choose-TieFolder($item) {
+    Write-Host "`nTie for '$($item.Video.Name)': two folders score the same." -ForegroundColor Yellow
+    $n = 0
+    foreach ($f in $item.TieFolders) {
+        $n++
+        Write-Host ("  [{0}] {1}" -f $n, $f.Name)
+    }
+    Write-Host "  [Q] leave it here"
+    Write-Host "Pick 1-$($item.TieFolders.Count) or Q: " -NoNewline
+    $ans = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
+    if ($ans -match '^[1-9]$') {
+        $idx = [int]$ans - 1
+        if ($idx -lt $item.TieFolders.Count) { return $item.TieFolders[$idx] }
+    }
+    return $null
 }
 
 # ================= Step 4: choose what to move =================
@@ -1324,10 +1497,15 @@ if ($plan.Count -eq 0) {
 }
 elseif ($plan.Count -eq 1) {
     Show-Plan 0
-    Write-Host "`nMove it? (Y/N): " -NoNewline
-    do { $k = Wait-Key } while ($k.Key -ne 'Y' -and $k.Key -ne 'N')
-    Write-Host $k.Key
-    if ($k.Key -eq 'Y') { $toMove = @($plan[0]) }
+    if ($plan[0].Tie) {
+        $picked = Choose-TieFolder $plan[0]
+        if ($picked) { $plan[0].Folder = $picked; $toMove = @($plan[0]) }
+    } else {
+        Write-Host "`nMove it? (Y/N): " -NoNewline
+        do { $k = Wait-Key } while ($k.Key -ne 'Y' -and $k.Key -ne 'N')
+        Write-Host $k.Key
+        if ($k.Key -eq 'Y') { $toMove = @($plan[0]) }
+    }
 }
 else {
     $pages = [int][math]::Ceiling($plan.Count / $perPage)
@@ -1341,14 +1519,34 @@ else {
         if ($msg) { Write-Host $msg -ForegroundColor Red; $msg = '' }
         Write-Host "Your choice: " -NoNewline
         $in = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
-        if ($in -eq 'A') { $toMove = $plan; $done = $true }
+        if ($in -eq 'A') {
+            # Tied items still need a pick: ask for each one before anything moves.
+            $toMove = @()
+            foreach ($it in $plan) {
+                if ($it.Tie) {
+                    $picked = Choose-TieFolder $it
+                    if ($picked) { $it.Folder = $picked; $toMove += $it }
+                } else { $toMove += $it }
+            }
+            $done = $true
+        }
         elseif ($in -eq 'Q' -or $in -eq 'N') { $done = $true }
         elseif ($in -eq 'F' -and $pages -gt 1) { $page = ($page + 1) % $pages }
         elseif ($in -eq 'B' -and $pages -gt 1) { $page = ($page - 1 + $pages) % $pages }
         else {
             $sel = Parse-Selection $in $plan.Count
             if ($null -eq $sel) { $msg = "Invalid input. Use numbers from 1 to $($plan.Count), like 1,3 or 2-4." }
-            else { $toMove = @($sel | ForEach-Object { $plan[$_ - 1] }); $done = $true }
+            else {
+                $toMove = @()
+                foreach ($idx in $sel) {
+                    $it = $plan[$idx - 1]
+                    if ($it.Tie) {
+                        $picked = Choose-TieFolder $it
+                        if ($picked) { $it.Folder = $picked; $toMove += $it }
+                    } else { $toMove += $it }
+                }
+                $done = $true
+            }
         }
     }
 }

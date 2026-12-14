@@ -127,6 +127,15 @@ function Show-Gui {
     [void]$lv.Columns.Add('Score', 70)
     [void]$lv.Columns.Add('Extra', 80)
     $ui.Lv = $lv
+    $lv.Add_MouseClick({
+        param($sender, $e)
+        if ($e.Button -ne 'Left') { return }
+        if ($e.X -lt 28) { return }   # the tick box: let the user tick or untick without opening the picker
+        $hit = $lv.HitTest($e.Location)
+        if (-not $hit -or -not $hit.Item) { return }
+        $it = $hit.Item.Tag
+        if ($it -and $it.Tie) { & $script:ui.TiePick $hit.Item }
+    })
     $form.Controls.Add($lv)
 
     $lblStatus = New-Object Windows.Forms.Label
@@ -210,6 +219,7 @@ function Show-Gui {
                 if ($item.IsSub) { $extra = 'sub only' } elseif ($item.Extra.Count -gt 0) { $extra = '+' + $item.Extra.Count }
                 $scoreText = [string]$item.Score + '%'
                 if ($item.IsNew) { $scoreText = 'new' }
+                elseif ($item.Tie) { $scoreText = 'tie' }   # plan 2.2: click the row to pick a folder
                 $row = New-Object Windows.Forms.ListViewItem([string]$item.Video.Name)
                 [void]$row.SubItems.Add([string]$item.Folder.Name)
                 [void]$row.SubItems.Add($scoreText)
@@ -238,6 +248,47 @@ function Show-Gui {
         }
     }
 
+    $onTiePick = {
+        param($row)
+        $item = $row.Tag
+        if (-not $item.Tie) { return }
+        $names = @($item.TieFolders | ForEach-Object { $_.Name })
+        $dlg = New-Object Windows.Forms.Form
+        $dlg.Text = 'Two folders match. Pick one.'
+        $dlg.StartPosition = 'CenterParent'
+        $dlg.FormBorderStyle = 'FixedDialog'
+        $dlg.MaximizeBox = $false
+        $dlg.MinimizeBox = $false
+        $dlg.ClientSize = New-Object Drawing.Size(420, 110)
+        $dlg.Font = $script:ui.Form.Font
+        $lst = New-Object Windows.Forms.ListBox
+        $lst.Location = New-Object Drawing.Point(12, 12)
+        $lst.Size = New-Object Drawing.Size(396, 52)
+        foreach ($n in $names) { [void]$lst.Items.Add($n) }
+        $lst.SelectedIndex = 0
+        $dlg.Controls.Add($lst)
+        $btnOk = New-Object Windows.Forms.Button
+        $btnOk.Text = 'Pick this folder'
+        $btnOk.Size = New-Object Drawing.Size(140, 30)
+        $btnOk.Location = New-Object Drawing.Point(12, 72)
+        $dlg.Controls.Add($btnOk)
+        $script:tiePicked = $null
+        $btnOk.Add_Click({
+            if ($lst.SelectedIndex -ge 0) { $script:tiePicked = $item.TieFolders[$lst.SelectedIndex] }
+            $dlg.DialogResult = 'OK'
+            $dlg.Close()
+        })
+        $lst.Add_DoubleClick({ if ($lst.SelectedIndex -ge 0) { $script:tiePicked = $item.TieFolders[$lst.SelectedIndex] }; $dlg.DialogResult = 'OK'; $dlg.Close() })
+        [void]$dlg.ShowDialog($script:ui.Form)
+        $dlg.Dispose()
+        if ($script:tiePicked) {
+            $item.Folder = $script:tiePicked
+            $item.Tie = $false
+            $item.TieFolders = @()
+            $row.SubItems[1].Text = [string]$item.Folder.Name
+            $row.SubItems[2].Text = [string]$item.Score + '%'
+        }
+    }
     $onBrowse = {
         $u = $script:ui
         $dlg = New-Object Windows.Forms.FolderBrowserDialog
@@ -258,7 +309,22 @@ function Show-Gui {
             return
         }
         $chosen = @()
-        foreach ($row in $u.Lv.Items) { if ($row.Checked) { $chosen += $row.Tag } }
+        $tiedRows = @()
+        foreach ($row in $u.Lv.Items) {
+            if (-not $row.Checked) { continue }
+            if ($row.Tag.Tie) { $tiedRows += $row } else { $chosen += $row.Tag }
+        }
+        if ($tiedRows.Count -gt 0) {
+            # Ask for a folder for each tied row before anything moves. The user can also cancel.
+            foreach ($tiedRow in $tiedRows) {
+                & $script:ui.TiePick $tiedRow
+                if ($tiedRow.Tag.Tie) {
+                    # still tied: the user closed the picker without a pick, so stop and move nothing
+                    return
+                }
+                $chosen += $tiedRow.Tag
+            }
+        }
         if ($chosen.Count -eq 0) {
             [Windows.Forms.MessageBox]::Show('No file is ticked.', 'Move Videos', 'OK', 'Information') | Out-Null
             return
@@ -507,6 +573,7 @@ function Show-Gui {
     }
 
     $ui.Scan = $onScan
+    $ui.TiePick = $onTiePick
     $btnScan.Add_Click($onScan)
     $btnBrowse.Add_Click($onBrowse)
     $btnMove.Add_Click($onMove)
