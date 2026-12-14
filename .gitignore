@@ -1,0 +1,6 @@
+# tool and chat files, not part of the program
+.freebuff/
+.cloud-attachments/
+
+# the test videos from a real run
+Test Files/

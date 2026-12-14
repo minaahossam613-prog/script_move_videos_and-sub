@@ -1,0 +1,138 @@
+# the packaged .exe has no console, so this can fail there
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+# A packaged .exe (ps2exe -noConsole) has no console window at all
+if (-not ('Win32.Con' -as [type])) {
+    Add-Type -Namespace Win32 -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'
+}
+$consoleWindow = [IntPtr]::Zero
+try { $consoleWindow = [Win32.Con]::GetConsoleWindow() } catch {}
+
+# True only when a real console is attached. Redirected output has no cursor and no keys.
+$hasConsole = $false
+try { $null = [Console]::KeyAvailable; $null = [Console]::SetCursorPosition(0, 0); $hasConsole = $true } catch { $hasConsole = $false }
+$consoleWidth = 0
+if ($hasConsole) { try { $consoleWidth = [Console]::WindowWidth } catch { $consoleWidth = 0 } }
+
+# ---- window or text mode: the window needs a desktop and free input and output ----
+$gui = $false
+if ($env:MV_FORCE_GUI -eq '1') {
+    $gui = $true
+}
+elseif ($env:MV_FORCE_CONSOLE -ne '1' -and [Environment]::UserInteractive) {
+    if ($env:BATFILE -like '*.exe') {
+        # the packaged .exe has no console, so the window is the only screen
+        $gui = $true
+    } else {
+        try {
+            if (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) { $gui = $true }
+        } catch { $gui = $false }
+    }
+}
+if ($gui) {
+    Show-Gui
+    return
+}
+
+# the text mode needs the banner size before the first screen
+Initialize-Banner
+
+# ================= Step 1: choose which file names to read =================
+Clear-Screen
+Draw-Banner
+if ($hasConsole) { [Console]::SetCursorPosition(0, $script:bannerRows) }
+Write-Host "Which video names should be read?" -ForegroundColor Cyan
+Write-Host "  [A] All languages - Arabic and others   (default, press Enter)"
+Write-Host "  [R] Arabic names only"
+Write-Host "  [E] English and other non-Arabic names"
+Write-Host "`nPress a key: " -NoNewline
+do { $k = Wait-Key } while ($k.Key -ne 'Enter' -and $k.Key -ne 'A' -and $k.Key -ne 'R' -and $k.Key -ne 'E')
+$mode = 'A'
+if ($k.Key -eq 'R') { $mode = 'R' } elseif ($k.Key -eq 'E') { $mode = 'E' }
+
+# ================= Step 2: scan =================
+$Path = $env:BATDIR
+$scan = Get-ScanResult $Path $mode
+$Path      = $scan.Path
+$modeName  = $scan.ModeName
+$plan      = @($scan.Plan)
+$noMatch   = @($scan.NoMatch)
+$skipped   = $scan.Skipped
+$subWillMove = $scan.SubWillMove
+$subUnmatched = @($scan.SubUnmatched)
+
+# ================= Step 3: screen =================
+function Show-Plan([int]$pg) {
+    Clear-Screen
+    Draw-Banner
+    if ($hasConsole) { [Console]::SetCursorPosition(0, $script:bannerRows) }
+    Write-Host "Filter: $modeName   |   Videos read: $($scan.Videos)   |   Skipped by filter: $skipped" -ForegroundColor Cyan
+    foreach ($n in ($noMatch | Select-Object -First 3)) { Write-Host ("No matching folder: " + (Cut $n 70)) -ForegroundColor DarkGray }
+    if ($noMatch.Count -gt 3) { Write-Host "... and $($noMatch.Count - 3) more without a folder" -ForegroundColor DarkGray }
+    Write-Host "Subtitle files found: $($scan.SubFiles)   |   will move: $subWillMove   |   not matched: $($subUnmatched.Count)" -ForegroundColor Cyan
+    foreach ($n in ($subUnmatched | Select-Object -First 3)) { Write-Host ("No video/folder for subtitle: " + (Cut $n.Name 60)) -ForegroundColor DarkGray }
+    if ($plan.Count -eq 0) { return }
+    $pages = [int][math]::Ceiling($plan.Count / $perPage)
+    Write-Host "`nMatches found (page $($pg + 1) of $pages)   [+N = subtitle / same-name files moving with the video]:" -ForegroundColor Cyan
+    $start = $pg * $perPage
+    $end   = [math]::Min($start + $perPage, $plan.Count) - 1
+    for ($i = $start; $i -le $end; $i++) {
+        $p = $plan[$i]
+        $x = ''; if ($p.IsSub) { $x = ' [sub only]' } elseif ($p.Extra.Count -gt 0) { $x = " +$($p.Extra.Count)" }
+        $scoreTag = "[$($p.Score)%]"
+        $folderName = $p.Folder.Name
+        if ($p.IsNew) { $scoreTag = '[new]'; $folderName = $p.Folder.Name + ' (new folder)' }
+        Write-Host ("{0,3}. {1} {2}  ->  {3}{4}" -f ($i + 1), $scoreTag, (Cut $p.Video.Name 36), (Cut $folderName 36), $x) -ForegroundColor Yellow
+    }
+}
+
+# ================= Step 4: choose what to move =================
+$toMove = @()
+if ($plan.Count -eq 0) {
+    Show-Plan 0
+    Write-Host "`nNothing to move." -ForegroundColor Yellow
+}
+elseif ($plan.Count -eq 1) {
+    Show-Plan 0
+    Write-Host "`nMove it? (Y/N): " -NoNewline
+    do { $k = Wait-Key } while ($k.Key -ne 'Y' -and $k.Key -ne 'N')
+    Write-Host $k.Key
+    if ($k.Key -eq 'Y') { $toMove = @($plan[0]) }
+}
+else {
+    $pages = [int][math]::Ceiling($plan.Count / $perPage)
+    $page = 0; $msg = ''; $done = $false
+    while (-not $done) {
+        Show-Plan $page
+        Write-Host "`nType the numbers to move, e.g.  1,3,5   or   2-4   (Arabic digits work too)"
+        $help = "A = move ALL    Q = cancel"
+        if ($pages -gt 1) { $help += "    F = next page    B = previous page" }
+        Write-Host $help -ForegroundColor DarkGray
+        if ($msg) { Write-Host $msg -ForegroundColor Red; $msg = '' }
+        Write-Host "Your choice: " -NoNewline
+        $in = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
+        if ($in -eq 'A') { $toMove = $plan; $done = $true }
+        elseif ($in -eq 'Q' -or $in -eq 'N') { $done = $true }
+        elseif ($in -eq 'F' -and $pages -gt 1) { $page = ($page + 1) % $pages }
+        elseif ($in -eq 'B' -and $pages -gt 1) { $page = ($page - 1 + $pages) % $pages }
+        else {
+            $sel = Parse-Selection $in $plan.Count
+            if ($null -eq $sel) { $msg = "Invalid input. Use numbers from 1 to $($plan.Count), like 1,3 or 2-4." }
+            else { $toMove = @($sel | ForEach-Object { $plan[$_ - 1] }); $done = $true }
+        }
+    }
+}
+
+# ================= Step 5: move =================
+if ($toMove.Count -gt 0) {
+    Write-Host ""
+    $res = Invoke-Move $toMove $Path
+    Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
+    if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
+}
+elseif ($plan.Count -gt 0) {
+    Write-Host "`nCancelled."
+}
+
+Write-Host "`nPress any key to close..." -ForegroundColor DarkGray
+[void](Wait-Key)

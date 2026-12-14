@@ -10,21 +10,448 @@ exit /b
 #PS_START#
 $ErrorActionPreference = 'Stop'
 try {
-# the packaged .exe has no console, so this can fail there
-try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+# ================= Settings =================
+# The default values of this build. The window can change them, and the next Scan uses them.
+$Threshold = 0.75    # 1.0 = every word of the shorter name must be in the other name
+$exts      = '.mp4','.mkv','.avi','.mov','.wmv','.flv','.webm','.m4v'
 
-# A packaged .exe (ps2exe -noConsole) has no console window at all
-if (-not ('Win32.Con' -as [type])) {
-    Add-Type -Namespace Win32 -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'
+# Files that share the video's name (video.srt, video.ar.srt, video.en.forced.vtt ...) move together with it.
+# $MoveAllSameName = $true  -> ANY file with the same name moves too (subtitles, .nfo, thumbnails ...)
+# $MoveAllSameName = $false -> only subtitle files (all formats below) move with the video
+$MoveAllSameName = $false
+# $CreateFolder = $true -> a video with no matching folder gets a new folder named after it
+$CreateFolder = $true
+# Pictures that share the video name (poster.jpg, video.png ...) travel with the video too.
+# $MatchCompanions = $true -> a subtitle or a picture also moves when its name reaches the score
+# $MatchCompanions = $false -> only an exact name (with up to two language tags) moves a file
+$MatchCompanions = $true
+$imgExts   = '.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff'
+$subExts   = '.srt','.vtt','.ass','.ssa','.sub','.idx','.sup','.smi','.sami','.sbv','.ttml','.dfxp','.xml','.stl','.usf','.mpl','.jss','.aqt','.rt','.pjs','.lrc','.scc','.cap','.itt','.tt','.ytt','.srv1','.srv2','.srv3','.json3','.txt','.psb','.ssf','.mks','.vtt2'
+
+# One object holds every value that the scan and the move use.
+# A function reads $script:Config at call time, so a change in the window takes effect at the next Scan.
+$script:Config = [pscustomobject]@{
+    Threshold       = $Threshold
+    Exts            = @($exts)
+    MoveAllSameName = $MoveAllSameName
+    CreateFolder    = $CreateFolder
+    SubExts         = @($subExts)
+    ImgExts         = @($imgExts)
+    MatchCompanions = $MatchCompanions
 }
-$consoleWindow = [IntPtr]::Zero
-try { $consoleWindow = [Win32.Con]::GetConsoleWindow() } catch {}
 
-# True only when a real console is attached. Redirected output has no cursor and no keys.
-$hasConsole = $false
-try { $null = [Console]::KeyAvailable; $null = [Console]::SetCursorPosition(0, 0); $hasConsole = $true } catch { $hasConsole = $false }
-$consoleWidth = 0
-if ($hasConsole) { try { $consoleWidth = [Console]::WindowWidth } catch { $consoleWidth = 0 } }
+# Unifies Arabic letter variants and removes diacritics (uses \u codes so the file encoding never matters)
+function Normalize-Text([string]$s) {
+    $s = $s.ToLower()
+    $s = $s -replace '[\u064B-\u065F\u0670\u0640]', ''
+    $s = $s -replace '[\u0623\u0625\u0622]', [string][char]0x0627   # alef variants -> alef
+    $s = $s -replace '\u0629', [string][char]0x0647                 # teh marbuta -> heh
+    $s = $s -replace '\u0649', [string][char]0x064A                 # alef maksura -> yeh
+    $s
+}
+
+function Get-Tokens([string]$s) {
+    [regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value } | Select-Object -Unique
+}
+
+# Comparable "key" of a name: normalized words only (ignores punctuation, case, Arabic letter variants)
+function Get-Key([string]$s) {
+    ([regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value }) -join ' '
+}
+
+# Folder name for a video that has no matching folder.
+# Drops tags in brackets ([Arabic], (1080p), {x}), turns dots and underscores into spaces,
+# removes characters that a folder name can not hold, and keeps the words in their order.
+function Get-FolderName([string]$fileName) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($fileName)
+    $name = $name -replace '\[[^\]]*\]', ' '
+    $name = $name -replace '\([^\)]*\)', ' '
+    $name = $name -replace '\{[^\}]*\}', ' '
+    $name = $name -replace '[._]+', ' '
+    $name = $name -replace '[<>:"/\\|?*]', ' '
+    $name = $name -replace '\s+', ' '
+    $name = $name.Trim(' ', '.', ',', ';', '-', '_')
+    if ($name.Length -gt 120) {
+        $name = $name.Substring(0, 120)
+        $cut = $name.LastIndexOf(' ')
+        if ($cut -gt 20) { $name = $name.Substring(0, $cut) }
+        $name = $name.TrimEnd(' ', '.', ',', ';', '-', '_')
+    }
+    if (-not $name) { $name = 'New folder' }
+    $name
+}
+
+# Every video name a file could belong to: its name without extension,
+# and the same minus up to 2 trailing language tags  (Video.en.forced.srt -> Video.en.forced / Video.en / Video)
+function Get-Stems([string]$fileName) {
+    $stem = [IO.Path]::GetFileNameWithoutExtension($fileName)
+    $list = @($stem)
+    for ($i = 0; $i -lt 2; $i++) {
+        $dot = $stem.LastIndexOf('.')
+        if ($dot -lt 1) { break }
+        $tail = $stem.Substring($dot + 1)
+        if ($tail.Length -gt 12 -or $tail -match '\s') { break }
+        $stem = $stem.Substring(0, $dot)
+        $list += $stem
+    }
+    $list
+}
+
+# Match score: half precision (words of the video found in the folder),
+# half coverage (words of the folder found in the video). A short folder name alone can not reach 100%.
+function Get-MatchScore($videoTokens, $folderTokens) {
+    if ($folderTokens.Count -eq 0 -or $videoTokens.Count -eq 0) { return 0 }
+    $inter = @($videoTokens | Where-Object { $folderTokens -contains $_ }).Count
+    if ($inter -eq 0) { return 0 }
+    $precision = $inter / $videoTokens.Count
+    $coverage  = $inter / $folderTokens.Count
+    return (($precision + $coverage) / 2)
+}
+
+function Test-Lang([string]$name, [string]$langMode) {
+    if ($langMode -eq 'R') { return ($name -match '\p{IsArabic}') }
+    # English: any name without Arabic letters (Cyrillic, Chinese and others also pass)
+    if ($langMode -eq 'E') { return ($name -notmatch '\p{IsArabic}') }
+    return $true
+}
+
+# Finds the files that belong to a video: subtitles and pictures.
+# A file belongs to the video when its name equals the video name (with up to two language tags),
+# or when its words reach the minimum score of the video name. The second rule catches names
+# that carry extra tags, for example: "[Arabic] Best Movies 2024 [site.com].srt".
+function Get-Companions($video, $othersInfo) {
+    $c = $script:Config
+    $key = Get-Key $video.BaseName
+    if (-not $key) { return @() }
+    $vt = @(Get-Tokens $video.BaseName)
+    @($othersInfo | Where-Object {
+        $ext = $_.File.Extension.ToLower()
+        if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return $false }
+        if ($_.Keys -contains $key) { return $true }
+        if ($c.MatchCompanions) {
+            foreach ($k in $_.Keys) {
+                if (-not $k) { continue }
+                if ((Get-MatchScore $vt @(Get-Tokens $k)) -ge $c.Threshold) { return $true }
+            }
+        }
+        $false
+    } | ForEach-Object { $_.File })
+}
+
+# ================= Step A: scan a folder and build the plan =================
+# Returns one object for the screen mode and for the window, so both behave the same.
+function Get-ScanResult([string]$scanPath, [string]$langMode) {
+    $c = $script:Config
+    $p = $scanPath
+    if ($p -and $p.Length -gt 3) { $p = $p.TrimEnd('\') }
+    if ($p) { $p = [IO.Path]::GetFullPath($p) }
+    if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw "Folder not found: '$p'" }
+
+    $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
+    $folderTok = @{}
+    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-Tokens $f.Name) }
+
+    $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -contains $_.Extension.ToLower() })
+    $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
+    $others    = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $c.Exts -notcontains $_.Extension.ToLower() -and $_.FullName -ne $env:BATFILE })
+
+    $othersInfo = @($others | ForEach-Object {
+        [pscustomobject]@{ File = $_; Keys = @(Get-Stems $_.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ }) }
+    })
+    $skipped = $allVideos.Count - $videos.Count
+
+    $plan = @(); $noMatch = @()
+    $newFolders = @{}   # name (lower case) -> the folder object that the move will create
+    foreach ($v in $videos) {
+        $vt = @(Get-Tokens $v.BaseName)
+        $best = $null; $bestScore = 0; $bestLen = 0
+        foreach ($f in $folders) {
+            $ft = $folderTok[$f.FullName]
+            $score = Get-MatchScore $vt $ft
+            if ($score -eq 0) { continue }
+            # On a tie, prefer the more specific folder (more words in its name)
+            if ($score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
+                $bestScore = $score; $best = $f; $bestLen = $ft.Count
+            }
+        }
+        if ($best -and $bestScore -ge $c.Threshold) {
+            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = $false }
+        }
+        elseif ($c.CreateFolder) {
+            # No folder matches: the video gets its own folder, made at move time
+            $name = Get-FolderName $v.Name
+            $key  = $name.ToLower()
+            $target = $null
+            if ($newFolders.ContainsKey($key)) { $target = $newFolders[$key] }
+            if (-not $target) {
+                $same = @($folders | Where-Object { $_.Name -eq $name })
+                if ($same.Count -gt 0) { $target = $same[0] }
+                else { $target = [pscustomobject]@{ Name = $name; FullName = (Join-Path $p $name); IsNew = $true } }
+                $newFolders[$key] = $target
+            }
+            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = [bool]$target.IsNew }
+        }
+        else {
+            $noMatch += $v.Name
+        }
+    }
+
+    # ---- Subtitles left behind in the main folder without their video (e.g. the video was moved in an earlier run) ----
+    $moving = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
+
+    $orphanExts = @($c.SubExts | Where-Object { $_ -ne '.txt' -and $_ -ne '.xml' -and $_ -ne '.json3' })
+    $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
+    if ($orphans.Count -gt 0) {
+        # every video that is already in place: name -> the exact directory that holds it (main folder included)
+        $inFolders = @{}
+        foreach ($f in $folders) {
+            Get-ChildItem -LiteralPath $f.FullName -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $c.Exts -contains $_.Extension.ToLower() } |
+                ForEach-Object { $k = Get-Key $_.BaseName; if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $_.Directory } }
+        }
+        foreach ($v in $allVideos) {
+            $k = Get-Key $v.BaseName
+            if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $v.Directory }
+        }
+        foreach ($o in $orphans) {
+            if (-not (Test-Lang ([IO.Path]::GetFileNameWithoutExtension($o.Name)) $langMode)) { continue }
+            $dest = $null
+            foreach ($stem in (Get-Stems $o.Name)) {
+                $k = Get-Key $stem
+                if ($k -and $inFolders.ContainsKey($k)) { $dest = $inFolders[$k]; break }
+            }
+            # No video anywhere: leave the subtitle alone. A subtitle never moves without its video.
+            if (-not $dest) { continue }
+            # The video is still in the main folder: leave the subtitle beside it.
+            if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
+            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); IsSub = $true; IsNew = $false }
+            [void]$moving.Add($o.FullName)
+        }
+    }
+
+    # Subtitle report (shown on screen)
+    $subFiles     = @($others | Where-Object { $c.SubExts -contains $_.Extension.ToLower() })
+    $subUnmatched = @($subFiles | Where-Object { -not $moving.Contains($_.FullName) })
+    $subWillMove  = $subFiles.Count - $subUnmatched.Count
+
+    $modeName = @{ A = 'All languages'; R = 'Arabic only'; E = 'Non-Arabic only' }[$langMode]
+    [pscustomobject]@{
+        Path         = $p
+        Mode         = $langMode
+        ModeName     = $modeName
+        Plan         = @($plan)
+        NoMatch      = @($noMatch)
+        Videos       = $videos.Count
+        Skipped      = $skipped
+        Folders      = $folders.Count
+        SubFiles     = $subFiles.Count
+        SubUnmatched = @($subUnmatched)
+        SubWillMove  = $subWillMove
+    }
+}
+
+# ================= Step B: move (works with long paths, over 260 characters) =================
+# Adds the \\?\ prefix so Windows skips the 260-character limit
+function Get-LongPath([string]$p) {
+    if ($p.StartsWith('\\?\')) { return $p }
+    if ($p.StartsWith('\\'))   { return '\\?\UNC\' + $p.Substring(2) }   # network path
+    return '\\?\' + $p
+}
+
+# Moves a file with the Windows API directly (MoveFileEx), so .NET's path checks can't reject
+# names with unusual characters (Cyrillic, long names, etc.) and the 260-character limit doesn't apply
+if (-not ('Win32.Native' -as [type])) {
+    Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern uint GetFileAttributesW(string lpFileName);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+'@
+}
+
+# Makes the folder with the Windows API too, so the .NET path checks can not reject the name.
+# Returns $true when this call made the folder, $false when it was already there.
+function New-FolderLong($folder) {
+    $lp = Get-LongPath $folder.FullName
+    if ([Win32.Native]::CreateDirectoryW($lp, [IntPtr]::Zero)) { return $true }
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($code -eq 183) { return $false }                                                   # already exists
+    if ([Win32.Native]::GetFileAttributesW($lp) -ne [uint32]::MaxValue) { return $false }  # already exists
+    throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
+}
+
+function Move-Long($file, $folder) {
+    $dst  = $folder.FullName.TrimEnd('\') + '\' + $file.Name
+    $lsrc = Get-LongPath $file.FullName
+    $ldst = Get-LongPath $dst
+    if ([Win32.Native]::GetFileAttributesW($ldst) -ne [uint32]::MaxValue) {
+        throw "File already exists in the target folder: '$($file.Name)' -> '$($folder.FullName)'"
+    }
+    # flag 2 = allow moving between different drives
+    if (-not [Win32.Native]::MoveFileExW($lsrc, $ldst, 2)) {
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
+    }
+}
+
+# ---- undo log: one line per moved or failed file ----
+# The log goes inside the folder that the run made. When the run makes no new folder, the log
+# goes in the scanned folder beside the videos. The lines are kept in memory and saved at the end.
+$script:logPath  = $null
+$script:logLines = $null
+function Start-Log {
+    $script:logPath  = $null
+    $script:logLines = New-Object System.Collections.ArrayList
+    [void]$script:logLines.Add('Move log - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+}
+function Write-Log([string]$line) {
+    if (-not $script:logLines) { return }
+    [void]$script:logLines.Add($line)
+}
+# $preferFolder = the new folder of this run (can be $null), $fallbackFolder = the scanned folder.
+function Save-Log([string]$preferFolder, [string]$fallbackFolder) {
+    if (-not $script:logLines -or $script:logLines.Count -eq 0) { return }
+    $name  = 'move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt'
+    $tries = @()
+    if ($preferFolder)   { $tries += (Join-Path $preferFolder $name) }
+    if ($fallbackFolder) { $tries += (Join-Path $fallbackFolder $name) }
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($path in $tries) {
+        # the plain path first (works inside the .exe), then the long-path form
+        foreach ($p in @($path, (Get-LongPath $path))) {
+            try {
+                [IO.File]::WriteAllLines($p, [string[]]$script:logLines, $utf8)
+                $script:logPath = $path
+                return
+            } catch {}
+        }
+    }
+}
+
+# Moves every item of the plan. Returns the counts and the log path.
+function Invoke-Move($movePlan, [string]$movePath) {
+    $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
+    $errors = New-Object System.Collections.ArrayList
+    $madeFolders = New-Object 'System.Collections.Generic.HashSet[string]'
+    $newHome = $null   # the first new folder: the log goes inside it
+    $script:logPath = $null
+    if (@($movePlan).Count -gt 0) { Start-Log }
+    foreach ($item in $movePlan) {
+        try {
+            # a folder that the scan proposed does not exist yet
+            if ($item.Folder.IsNew -and $madeFolders.Add($item.Folder.FullName)) {
+                if (New-FolderLong $item.Folder) { Write-Log ("MADE   " + $item.Folder.FullName) }
+                if (-not $newHome) { $newHome = $item.Folder.FullName }
+            }
+            Move-Long $item.Video $item.Folder
+            Write-Log ("MOVED  " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
+            if ($item.IsSub) { $extraOk++ } else { $ok++ }
+        } catch {
+            if ($item.IsSub) { $extraFail++ } else { $fail++ }
+            $msg = $_.Exception.Message
+            if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+            Write-Host "Failed: $($item.Video.Name) - $msg" -ForegroundColor Red
+            [void]$errors.Add("$($item.Video.Name): $msg")
+            Write-Log ("FAILED " + $item.Video.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
+            if ($item.Extra.Count -gt 0) { Write-Host "  Its $($item.Extra.Count) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+            continue   # video not moved, so keep its subtitles beside it
+        }
+        foreach ($e in $item.Extra) {
+            try {
+                Move-Long $e $item.Folder
+                Write-Log ("MOVED  " + $e.FullName + "  ->  " + $item.Folder.FullName)
+                $extraOk++
+            }
+            catch {
+                $extraFail++
+                $msg = $_.Exception.Message
+                if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+                Write-Host "Failed (extra file): $($e.Name) - $msg" -ForegroundColor Red
+                [void]$errors.Add("$($e.Name): $msg")
+                Write-Log ("FAILED " + $e.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
+            }
+        }
+    }
+    Save-Log $newHome $movePath
+    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = @($errors); LogPath = $script:logPath }
+}
+
+# ================= Texts: the long messages of the window in one place =================
+
+# The "How it works" page. It tells the same steps for the window and the text mode.
+function Get-HowItWorksText {
+@'
+How the program works
+
+1. Find the folder
+The program reads the folder that holds the script or the .exe. The .bat file
+passes its own folder. The program never moves itself.
+
+2. Choose which names to read
+A = all names, R = names with Arabic letters, E = names without Arabic letters.
+
+3. Read the folder
+It lists the subfolders and the video files in the main folder. A video is a file
+with one of the video extensions set on the Settings page.
+
+4. Score each video against each subfolder
+The name is split into words. Arabic letter variants are unified and diacritics are
+removed. The score has two halves: the part of the video words found in the folder,
+and the part of the folder words found in the video. The average is the score.
+The best folder wins. On a tie, the folder with more words wins. A folder below the
+minimum score is not used. If no folder reaches the minimum, the video gets a new
+folder named after it. This is the "Make a folder" value on the Settings page.
+
+5. Attach the files that belong to the video
+Subtitles and pictures move with the video. A file belongs to the video in two ways:
+  a) its name equals the video name, with up to two language tags allowed:
+     Video.mp4 + Video.en.srt + Video.ar.forced.srt
+  b) its words reach the minimum score of the video name, so tags do not stop it:
+     [Arabic] Video [site.com].srt and Video.jpg move with Video.mp4
+Rule (b) is the "Match by name score" value. Other files stay. The "Move every file"
+value takes every file with the same name.
+
+6. Handle subtitles left in the main folder
+A subtitle with no video in the main folder is matched to a video that was moved
+before. It moves only when that video sits in a subfolder. A subtitle never moves
+while its video is still in the main folder.
+
+7. Show the plan
+The list shows the video, its folder, the score, and the extra file count.
+In the window every row has a tick. In the text mode you type numbers such as
+1,3,5 or 2-4. Nothing moves before you confirm.
+
+8. Move
+Each file moves with the Windows API (MoveFileExW) and a \\?\ long-path prefix,
+so long names and names in other alphabets work. The program never overwrites:
+a name that already exists in the target folder is an error, not a replace.
+A video that fails keeps its subtitles beside it.
+
+9. Write the log
+The log move_log_YYYYMMDD_HHMMSS.txt goes inside the new folder that the run made.
+When the run makes no new folder, it goes in the scanned folder.
+One line per file: MOVED old -> new, or FAILED old -> new : reason.
+Use the log to move files back by hand. There is no automatic undo.
+'@
+}
+
+# The part of the Settings page that is not editable.
+function Get-SettingsInfoText {
+    $c = $script:Config
+    $sameName = 'No (subtitle files only)'
+    if ($c.MoveAllSameName) { $sameName = 'Yes (every file with the same name)' }
+    $newFolder = 'No'
+    if ($c.CreateFolder) { $newFolder = 'Yes (named after the video)' }
+    $matchByName = 'No (same name only)'
+    if ($c.MatchCompanions) { $matchByName = 'Yes (tags are allowed)' }
+@"
+$($c.SubExts.Count) subtitle formats move with a video. Language filter: A = all names, R = Arabic letters, E = no Arabic letters.
+Log: move_log_YYYYMMDD_HHMMSS.txt inside the new folder (or in the scanned folder if no new folder was made), one line per file (MOVED or FAILED).
+"@
+}
 
 # ================= Banner: wide ASCII art, color changes every second, runs non-stop =================
 $art = @'
@@ -40,16 +467,21 @@ $art = @'
 $colors = 'Red','Yellow','Green','Cyan','Blue','Magenta','White'
 $global:ci = 0
 $bannerWidth = 95   # the art needs this many columns
-$showBanner = $hasConsole -and ($consoleWidth -ge $bannerWidth)
-$bannerRows = 8     # 7 lines of art + 1 blank line
-if (-not $showBanner) { $bannerRows = 2 }   # one short title line + 1 blank line
+$script:showBanner = $false
+$script:bannerRows = 2   # one short title line + 1 blank line
 $perPage = 10       # how many matches are shown per page
+
+# The wide banner needs a real console that is wide enough. Call this before the text screen.
+function Initialize-Banner {
+    $script:showBanner = $hasConsole -and ($consoleWidth -ge $bannerWidth)
+    if ($script:showBanner) { $script:bannerRows = 8 } else { $script:bannerRows = 2 }
+}
 
 function Draw-Banner {
     if (-not $hasConsole) { return }
     $l = [Console]::CursorLeft; $t = [Console]::CursorTop
     [Console]::SetCursorPosition(0, 0)
-    if ($showBanner) {
+    if ($script:showBanner) {
         Write-Host $art -ForegroundColor $colors[$global:ci % $colors.Count]
     } else {
         Write-Host 'MOVE VIDEOS AND SUBTITLES' -ForegroundColor $colors[$global:ci % $colors.Count]
@@ -141,258 +573,6 @@ function Parse-Selection([string]$s, [int]$max) {
 
 function Cut([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n - 3) + '...' } else { $s } }
 
-# ================= Settings =================
-$Threshold = 0.75    # 1.0 = every word of the shorter name must be in the other name
-$exts      = '.mp4','.mkv','.avi','.mov','.wmv','.flv','.webm','.m4v'
-
-# Files that share the video's name (video.srt, video.ar.srt, video.en.forced.vtt ...) move together with it.
-# $MoveAllSameName = $true  -> ANY file with the same name moves too (subtitles, .nfo, thumbnails ...)
-# $MoveAllSameName = $false -> only subtitle files (all formats below) move with the video
-$MoveAllSameName = $false
-$subExts   = '.srt','.vtt','.ass','.ssa','.sub','.idx','.sup','.smi','.sami','.sbv','.ttml','.dfxp','.xml','.stl','.usf','.mpl','.jss','.aqt','.rt','.pjs','.lrc','.scc','.cap','.itt','.tt','.ytt','.srv1','.srv2','.srv3','.json3','.txt','.psb','.ssf','.mks','.vtt2'
-
-# Unifies Arabic letter variants and removes diacritics (uses \u codes so the file encoding never matters)
-function Normalize-Text([string]$s) {
-    $s = $s.ToLower()
-    $s = $s -replace '[\u064B-\u065F\u0670\u0640]', ''
-    $s = $s -replace '[\u0623\u0625\u0622]', [string][char]0x0627   # alef variants -> alef
-    $s = $s -replace '\u0629', [string][char]0x0647                 # teh marbuta -> heh
-    $s = $s -replace '\u0649', [string][char]0x064A                 # alef maksura -> yeh
-    $s
-}
-
-function Get-Tokens([string]$s) {
-    [regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value } | Select-Object -Unique
-}
-
-# Match score: half precision (words of the video found in the folder),
-# half coverage (words of the folder found in the video). A short folder name alone can not reach 100%.
-function Get-MatchScore($videoTokens, $folderTokens) {
-    if ($folderTokens.Count -eq 0 -or $videoTokens.Count -eq 0) { return 0 }
-    $inter = @($videoTokens | Where-Object { $folderTokens -contains $_ }).Count
-    if ($inter -eq 0) { return 0 }
-    $precision = $inter / $videoTokens.Count
-    $coverage  = $inter / $folderTokens.Count
-    return (($precision + $coverage) / 2)
-}
-
-function Test-Lang([string]$name, [string]$langMode) {
-    if ($langMode -eq 'R') { return ($name -match '\p{IsArabic}') }
-    # English: any name without Arabic letters (Cyrillic, Chinese and others also pass)
-    if ($langMode -eq 'E') { return ($name -notmatch '\p{IsArabic}') }
-    return $true
-}
-
-# Comparable "key" of a name: normalized words only (ignores punctuation, case, Arabic letter variants)
-function Get-Key([string]$s) {
-    ([regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value }) -join ' '
-}
-
-# Every video name a file could belong to: its name without extension,
-# and the same minus up to 2 trailing language tags  (Video.en.forced.srt -> Video.en.forced / Video.en / Video)
-function Get-Stems([string]$fileName) {
-    $stem = [IO.Path]::GetFileNameWithoutExtension($fileName)
-    $list = @($stem)
-    for ($i = 0; $i -lt 2; $i++) {
-        $dot = $stem.LastIndexOf('.')
-        if ($dot -lt 1) { break }
-        $tail = $stem.Substring($dot + 1)
-        if ($tail.Length -gt 12 -or $tail -match '\s') { break }
-        $stem = $stem.Substring(0, $dot)
-        $list += $stem
-    }
-    $list
-}
-
-# Finds the files that belong to a video: same name (+ optional language tags) + any extension
-function Get-Companions($video, $othersInfo) {
-    $key = Get-Key $video.BaseName
-    if (-not $key) { return @() }
-    @($othersInfo | Where-Object {
-        ($MoveAllSameName -or ($subExts -contains $_.File.Extension.ToLower())) -and ($_.Keys -contains $key)
-    } | ForEach-Object { $_.File })
-}
-
-# ================= Step A: scan a folder and build the plan =================
-# Returns one object for the screen mode and for the window, so both behave the same.
-function Get-ScanResult([string]$scanPath, [string]$langMode) {
-    $p = $scanPath
-    if ($p -and $p.Length -gt 3) { $p = $p.TrimEnd('\') }
-    if ($p) { $p = [IO.Path]::GetFullPath($p) }
-    if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw "Folder not found: '$p'" }
-
-    $folders   = @(Get-ChildItem -LiteralPath $p -Directory)
-    $folderTok = @{}
-    foreach ($f in $folders) { $folderTok[$f.FullName] = @(Get-Tokens $f.Name) }
-
-    $allVideos = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $exts -contains $_.Extension.ToLower() })
-    $videos    = @($allVideos | Where-Object { Test-Lang $_.BaseName $langMode })
-    $others    = @(Get-ChildItem -LiteralPath $p -File | Where-Object { $exts -notcontains $_.Extension.ToLower() -and $_.FullName -ne $env:BATFILE })
-
-    $othersInfo = @($others | ForEach-Object {
-        [pscustomobject]@{ File = $_; Keys = @(Get-Stems $_.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ }) }
-    })
-    $skipped = $allVideos.Count - $videos.Count
-
-    $plan = @(); $noMatch = @()
-    foreach ($v in $videos) {
-        $vt = @(Get-Tokens $v.BaseName)
-        $best = $null; $bestScore = 0; $bestLen = 0
-        foreach ($f in $folders) {
-            $ft = $folderTok[$f.FullName]
-            $score = Get-MatchScore $vt $ft
-            if ($score -eq 0) { continue }
-            # On a tie, prefer the more specific folder (more words in its name)
-            if ($score -gt $bestScore -or ($score -eq $bestScore -and $ft.Count -gt $bestLen)) {
-                $bestScore = $score; $best = $f; $bestLen = $ft.Count
-            }
-        }
-        if ($best -and $bestScore -ge $Threshold) {
-            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @(Get-Companions $v $othersInfo); IsSub = $false }
-        } else {
-            $noMatch += $v.Name
-        }
-    }
-
-    # ---- Subtitles left behind in the main folder without their video (e.g. the video was moved in an earlier run) ----
-    $moving = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
-
-    $orphanExts = @($subExts | Where-Object { $_ -ne '.txt' -and $_ -ne '.xml' -and $_ -ne '.json3' })
-    $orphans = @($others | Where-Object { $orphanExts -contains $_.Extension.ToLower() -and -not $moving.Contains($_.FullName) })
-    if ($orphans.Count -gt 0) {
-        # every video that is already in place: name -> the exact directory that holds it (main folder included)
-        $inFolders = @{}
-        foreach ($f in $folders) {
-            Get-ChildItem -LiteralPath $f.FullName -File -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $exts -contains $_.Extension.ToLower() } |
-                ForEach-Object { $k = Get-Key $_.BaseName; if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $_.Directory } }
-        }
-        foreach ($v in $allVideos) {
-            $k = Get-Key $v.BaseName
-            if ($k -and -not $inFolders.ContainsKey($k)) { $inFolders[$k] = $v.Directory }
-        }
-        foreach ($o in $orphans) {
-            if (-not (Test-Lang ([IO.Path]::GetFileNameWithoutExtension($o.Name)) $langMode)) { continue }
-            $dest = $null
-            foreach ($stem in (Get-Stems $o.Name)) {
-                $k = Get-Key $stem
-                if ($k -and $inFolders.ContainsKey($k)) { $dest = $inFolders[$k]; break }
-            }
-            # No video anywhere: leave the subtitle alone. A subtitle never moves without its video.
-            if (-not $dest) { continue }
-            # The video is still in the main folder: leave the subtitle beside it.
-            if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
-            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); IsSub = $true }
-            [void]$moving.Add($o.FullName)
-        }
-    }
-
-    # Subtitle report (shown on screen)
-    $subFiles     = @($others | Where-Object { $subExts -contains $_.Extension.ToLower() })
-    $subUnmatched = @($subFiles | Where-Object { -not $moving.Contains($_.FullName) })
-    $subWillMove  = $subFiles.Count - $subUnmatched.Count
-
-    $modeName = @{ A = 'All languages'; R = 'Arabic only'; E = 'Non-Arabic only' }[$langMode]
-    [pscustomobject]@{
-        Path         = $p
-        Mode         = $langMode
-        ModeName     = $modeName
-        Plan         = @($plan)
-        NoMatch      = @($noMatch)
-        Videos       = $videos.Count
-        Skipped      = $skipped
-        Folders      = $folders.Count
-        SubFiles     = $subFiles.Count
-        SubUnmatched = @($subUnmatched)
-        SubWillMove  = $subWillMove
-    }
-}
-
-# ================= Step B: move (works with long paths, over 260 characters) =================
-# Adds the \\?\ prefix so Windows skips the 260-character limit
-function Get-LongPath([string]$p) {
-    if ($p.StartsWith('\\?\')) { return $p }
-    if ($p.StartsWith('\\'))   { return '\\?\UNC\' + $p.Substring(2) }   # network path
-    return '\\?\' + $p
-}
-
-# Moves a file with the Windows API directly (MoveFileEx), so .NET's path checks can't reject
-# names with unusual characters (Cyrillic, long names, etc.) and the 260-character limit doesn't apply
-if (-not ('Win32.Native' -as [type])) {
-    Add-Type -Namespace Win32 -Name Native -MemberDefinition @'
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern uint GetFileAttributesW(string lpFileName);
-'@
-}
-
-function Move-Long($file, $folder) {
-    $dst  = $folder.FullName.TrimEnd('\') + '\' + $file.Name
-    $lsrc = Get-LongPath $file.FullName
-    $ldst = Get-LongPath $dst
-    if ([Win32.Native]::GetFileAttributesW($ldst) -ne [uint32]::MaxValue) {
-        throw "File already exists in the target folder: '$($file.Name)' -> '$($folder.FullName)'"
-    }
-    # flag 2 = allow moving between different drives
-    if (-not [Win32.Native]::MoveFileExW($lsrc, $ldst, 2)) {
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
-    }
-}
-
-# ---- undo log: one line per moved or failed file, written next to the videos ----
-$script:logPath = $null
-function Start-Log([string]$logFolder) {
-    $script:logPath = Join-Path $logFolder ('move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt')
-    try { Add-Content -LiteralPath $script:logPath -Value ("Move log - " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding UTF8 } catch {}
-}
-function Write-Log([string]$line) {
-    if (-not $script:logPath) { return }
-    try { Add-Content -LiteralPath $script:logPath -Value $line -Encoding UTF8 } catch {}
-}
-
-# Moves every item of the plan. Returns the counts and the log path.
-function Invoke-Move($movePlan, [string]$movePath) {
-    $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
-    $errors = New-Object System.Collections.ArrayList
-    $script:logPath = $null
-    if (@($movePlan).Count -gt 0) { Start-Log $movePath }
-    foreach ($item in $movePlan) {
-        try {
-            Move-Long $item.Video $item.Folder
-            Write-Log ("MOVED  " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
-            if ($item.IsSub) { $extraOk++ } else { $ok++ }
-        } catch {
-            if ($item.IsSub) { $extraFail++ } else { $fail++ }
-            $msg = $_.Exception.Message
-            if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-            Write-Host "Failed: $($item.Video.Name) - $msg" -ForegroundColor Red
-            [void]$errors.Add("$($item.Video.Name): $msg")
-            Write-Log ("FAILED " + $item.Video.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
-            if ($item.Extra.Count -gt 0) { Write-Host "  Its $($item.Extra.Count) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
-            continue   # video not moved, so keep its subtitles beside it
-        }
-        foreach ($e in $item.Extra) {
-            try {
-                Move-Long $e $item.Folder
-                Write-Log ("MOVED  " + $e.FullName + "  ->  " + $item.Folder.FullName)
-                $extraOk++
-            }
-            catch {
-                $extraFail++
-                $msg = $_.Exception.Message
-                if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-                Write-Host "Failed (extra file): $($e.Name) - $msg" -ForegroundColor Red
-                [void]$errors.Add("$($e.Name): $msg")
-                Write-Log ("FAILED " + $e.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
-            }
-        }
-    }
-    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = @($errors); LogPath = $script:logPath }
-}
-
 # ================= Window mode (WinForms, inside PowerShell) =================
 function Show-Gui {
     Add-Type -AssemblyName System.Windows.Forms
@@ -416,6 +596,13 @@ function Show-Gui {
     $form.StartPosition = 'CenterScreen'
     $form.Font          = $font
     $form.BackColor     = [Drawing.Color]::FromArgb(246, 247, 249)
+    # The window uses Mina.ico beside the script, or the icon inside the .exe.
+    try {
+        $icoFile = Join-Path $PSScriptRoot 'Mina.ico'
+        $exeName = [IO.Path]::GetFileNameWithoutExtension([Windows.Forms.Application]::ExecutablePath)
+        if (Test-Path -LiteralPath $icoFile) { $form.Icon = New-Object Drawing.Icon $icoFile }
+        elseif ($exeName -ne 'powershell') { $form.Icon = [Drawing.Icon]::ExtractAssociatedIcon([Windows.Forms.Application]::ExecutablePath) }
+    } catch {}
     $ui.Form = $form
 
     $title = New-Object Windows.Forms.Label
@@ -568,6 +755,14 @@ function Show-Gui {
     $ui.BtnClose = $btnClose
     $form.Controls.Add($btnClose)
 
+    $btnSettings = New-Object Windows.Forms.Button
+    $btnSettings.Text     = 'Settings'
+    $btnSettings.Location = New-Object Drawing.Point(764, 556)
+    $btnSettings.Size     = New-Object Drawing.Size(96, 32)
+    $btnSettings.Anchor   = 'Bottom,Right'
+    $ui.BtnSettings = $btnSettings
+    $form.Controls.Add($btnSettings)
+
     # ---- actions ----
     $onScan = {
         $u = $script:ui
@@ -588,21 +783,26 @@ function Show-Gui {
             foreach ($item in $scan.Plan) {
                 $extra = ''
                 if ($item.IsSub) { $extra = 'sub only' } elseif ($item.Extra.Count -gt 0) { $extra = '+' + $item.Extra.Count }
+                $scoreText = [string]$item.Score + '%'
+                if ($item.IsNew) { $scoreText = 'new' }
                 $row = New-Object Windows.Forms.ListViewItem([string]$item.Video.Name)
                 [void]$row.SubItems.Add([string]$item.Folder.Name)
-                [void]$row.SubItems.Add([string]$item.Score + '%')
+                [void]$row.SubItems.Add($scoreText)
                 [void]$row.SubItems.Add($extra)
                 $row.Tag = $item
                 $row.Checked = $true
                 [void]$u.Lv.Items.Add($row)
             }
             $u.LblInfo.Text = "Folder: $($scan.Path)`r`nVideos read: $($scan.Videos)   |   Skipped by filter: $($scan.Skipped)   |   Folders: $($scan.Folders)   |   Subtitle files: $($scan.SubFiles) (will move: $($scan.SubWillMove))"
+            $newCount = @($scan.Plan | Where-Object { $_.IsNew }).Count
+            $newText = ''
+            if ($newCount -gt 0) { $newText = " $newCount new folder(s) will be made." }
             if ($scan.Plan.Count -eq 0) {
                 $u.LblStatus.Text = 'Nothing to move.'
             } elseif ($scan.NoMatch.Count -gt 0) {
-                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready. $($scan.NoMatch.Count) video(s) have no matching folder. Clear the ticks you do not want, then press Move checked."
+                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText $($scan.NoMatch.Count) video(s) have no matching folder. Clear the ticks you do not want, then press Move checked."
             } else {
-                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready. Clear the ticks you do not want, then press Move checked."
+                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText Clear the ticks you do not want, then press Move checked."
             }
         } catch {
             $u.LblInfo.Text = ''
@@ -680,6 +880,204 @@ function Show-Gui {
     }
     $onClose = { $script:ui.Form.Close() }
 
+    # Settings window: the steps in the top box, the editable values below it.
+    $onSettings = {
+        $dlg = New-Object Windows.Forms.Form
+        $dlg.Text            = 'Settings'
+        $dlg.ClientSize      = New-Object Drawing.Size(820, 630)
+        $dlg.StartPosition   = 'CenterParent'
+        $dlg.FormBorderStyle = 'FixedDialog'
+        $dlg.MaximizeBox     = $false
+        $dlg.MinimizeBox     = $false
+        $dlg.Font            = $script:ui.Form.Font
+        $dlg.BackColor       = [Drawing.Color]::FromArgb(246, 247, 249)
+
+        $mono  = New-Object Drawing.Font('Consolas', 9)
+        $small = New-Object Drawing.Font('Segoe UI', 8)
+        $gray  = [Drawing.Color]::FromArgb(92, 100, 112)
+
+        $grpHow = New-Object Windows.Forms.GroupBox
+        $grpHow.Text     = 'How it works'
+        $grpHow.Location = New-Object Drawing.Point(12, 10)
+        $grpHow.Size     = New-Object Drawing.Size(796, 266)
+        $dlg.Controls.Add($grpHow)
+
+        $txtHow = New-Object Windows.Forms.TextBox
+        $txtHow.Multiline  = $true
+        $txtHow.ReadOnly   = $true
+        $txtHow.TabStop    = $false
+        $txtHow.ScrollBars = 'Vertical'
+        $txtHow.WordWrap   = $false
+        $txtHow.Location   = New-Object Drawing.Point(12, 22)
+        $txtHow.Size       = New-Object Drawing.Size(772, 232)
+        $txtHow.Font       = $mono
+        $txtHow.BackColor  = [Drawing.Color]::White
+        $txtHow.Text       = Get-HowItWorksText
+        $grpHow.Controls.Add($txtHow)
+
+        # Two boxes: the rules on the left, the file types on the right.
+        $grpSet = New-Object Windows.Forms.GroupBox
+        $grpSet.Text     = 'Values'
+        $grpSet.Location = New-Object Drawing.Point(12, 284)
+        $grpSet.Size     = New-Object Drawing.Size(796, 282)
+        $dlg.Controls.Add($grpSet)
+
+        $grpRule = New-Object Windows.Forms.GroupBox
+        $grpRule.Text     = 'Matching and moving'
+        $grpRule.Location = New-Object Drawing.Point(14, 22)
+        $grpRule.Size     = New-Object Drawing.Size(378, 190)
+        $grpSet.Controls.Add($grpRule)
+
+        $lblScore = New-Object Windows.Forms.Label
+        $lblScore.Text     = 'Minimum match score (1-100):'
+        $lblScore.AutoSize = $true
+        $lblScore.Location = New-Object Drawing.Point(14, 31)
+        $grpRule.Controls.Add($lblScore)
+
+        $txtScore = New-Object Windows.Forms.TextBox
+        $txtScore.Location = New-Object Drawing.Point(204, 28)
+        $txtScore.Size     = New-Object Drawing.Size(64, 25)
+        $txtScore.Text     = [string][int]($script:Config.Threshold * 100)
+        $grpRule.Controls.Add($txtScore)
+
+        $chkMatch = New-Object Windows.Forms.CheckBox
+        $chkMatch.Text     = 'Match subtitles and pictures by name score'
+        $chkMatch.AutoSize = $true
+        $chkMatch.Location = New-Object Drawing.Point(14, 62)
+        $chkMatch.Checked  = [bool]$script:Config.MatchCompanions
+        $grpRule.Controls.Add($chkMatch)
+
+        $chkSame = New-Object Windows.Forms.CheckBox
+        $chkSame.Text     = 'Move every file with the same name'
+        $chkSame.AutoSize = $true
+        $chkSame.Location = New-Object Drawing.Point(14, 90)
+        $chkSame.Checked  = [bool]$script:Config.MoveAllSameName
+        $grpRule.Controls.Add($chkSame)
+
+        $chkNew = New-Object Windows.Forms.CheckBox
+        $chkNew.Text     = 'Make a folder when no folder matches'
+        $chkNew.AutoSize = $true
+        $chkNew.Location = New-Object Drawing.Point(14, 118)
+        $chkNew.Checked  = [bool]$script:Config.CreateFolder
+        $grpRule.Controls.Add($chkNew)
+
+        $lblRuleHint = New-Object Windows.Forms.Label
+        $lblRuleHint.Text     = 'With the name-score rule, a subtitle or a picture keeps its video even when its name has tags, for example [Arabic] ... [site.com].srt.'
+        $lblRuleHint.AutoSize = $false
+        $lblRuleHint.Size     = New-Object Drawing.Size(350, 44)
+        $lblRuleHint.Location = New-Object Drawing.Point(14, 144)
+        $lblRuleHint.Font     = $small
+        $lblRuleHint.ForeColor = $gray
+        $grpRule.Controls.Add($lblRuleHint)
+
+        $grpType = New-Object Windows.Forms.GroupBox
+        $grpType.Text     = 'File types'
+        $grpType.Location = New-Object Drawing.Point(404, 22)
+        $grpType.Size     = New-Object Drawing.Size(378, 190)
+        $grpSet.Controls.Add($grpType)
+
+        $lblExts = New-Object Windows.Forms.Label
+        $lblExts.Text     = 'Video extensions:'
+        $lblExts.AutoSize = $true
+        $lblExts.Location = New-Object Drawing.Point(14, 26)
+        $grpType.Controls.Add($lblExts)
+
+        $txtExts = New-Object Windows.Forms.TextBox
+        $txtExts.Location = New-Object Drawing.Point(14, 48)
+        $txtExts.Size     = New-Object Drawing.Size(350, 25)
+        $txtExts.Text     = ($script:Config.Exts -join ' ')
+        $grpType.Controls.Add($txtExts)
+
+        $lblImg = New-Object Windows.Forms.Label
+        $lblImg.Text     = 'Picture extensions (empty = pictures do not move):'
+        $lblImg.AutoSize = $true
+        $lblImg.Location = New-Object Drawing.Point(14, 84)
+        $grpType.Controls.Add($lblImg)
+
+        $txtImg = New-Object Windows.Forms.TextBox
+        $txtImg.Location = New-Object Drawing.Point(14, 106)
+        $txtImg.Size     = New-Object Drawing.Size(350, 25)
+        $txtImg.Text     = ($script:Config.ImgExts -join ' ')
+        $grpType.Controls.Add($txtImg)
+
+        $lblTypeHint = New-Object Windows.Forms.Label
+        $lblTypeHint.Text     = 'Write the values with a space between them. You can write a value with or without the dot.'
+        $lblTypeHint.AutoSize = $false
+        $lblTypeHint.Size     = New-Object Drawing.Size(350, 44)
+        $lblTypeHint.Location = New-Object Drawing.Point(14, 144)
+        $lblTypeHint.Font     = $small
+        $lblTypeHint.ForeColor = $gray
+        $grpType.Controls.Add($lblTypeHint)
+
+        $lblSaveInfo = New-Object Windows.Forms.Label
+        $lblSaveInfo.Text      = 'Press Save, then Scan again.'
+        $lblSaveInfo.AutoSize  = $true
+        $lblSaveInfo.Location  = New-Object Drawing.Point(16, 238)
+        $lblSaveInfo.ForeColor = $gray
+        $grpSet.Controls.Add($lblSaveInfo)
+
+        $btnSave = New-Object Windows.Forms.Button
+        $btnSave.Text     = 'Save'
+        $btnSave.Size     = New-Object Drawing.Size(94, 32)
+        $btnSave.Location = New-Object Drawing.Point(688, 230)
+        $btnSave.Font     = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
+        $grpSet.Controls.Add($btnSave)
+
+        $lblInfo = New-Object Windows.Forms.Label
+        $lblInfo.Text      = Get-SettingsInfoText
+        $lblInfo.AutoSize  = $false
+        $lblInfo.Size      = New-Object Drawing.Size(672, 34)
+        $lblInfo.Location  = New-Object Drawing.Point(16, 576)
+        $lblInfo.Font      = New-Object Drawing.Font('Segoe UI', 8.25)
+        $lblInfo.ForeColor = $gray
+        $dlg.Controls.Add($lblInfo)
+
+        $onSave = {
+            $pct = 0
+            if (-not [int]::TryParse($txtScore.Text.Trim(), [ref]$pct) -or $pct -lt 1 -or $pct -gt 100) {
+                [Windows.Forms.MessageBox]::Show('The score must be a whole number from 1 to 100.', 'Settings', 'OK', 'Warning') | Out-Null
+                return
+            }
+            $list = @($txtExts.Text -split '[\s,;]+' | Where-Object { $_ } | ForEach-Object {
+                $e = $_.ToLower()
+                if (-not $e.StartsWith('.')) { $e = '.' + $e }
+                $e
+            })
+            if ($list.Count -eq 0) {
+                [Windows.Forms.MessageBox]::Show('Type at least one video extension, for example .mp4 .mkv', 'Settings', 'OK', 'Warning') | Out-Null
+                return
+            }
+            $imgList = @($txtImg.Text -split '[\s,;]+' | Where-Object { $_ } | ForEach-Object {
+                $i = $_.ToLower()
+                if (-not $i.StartsWith('.')) { $i = '.' + $i }
+                $i
+            })
+            $script:Config.Threshold       = $pct / 100
+            $script:Config.Exts            = @($list)
+            $script:Config.ImgExts         = @($imgList)
+            $script:Config.MoveAllSameName = [bool]$chkSame.Checked
+            $script:Config.CreateFolder    = [bool]$chkNew.Checked
+            $script:Config.MatchCompanions = [bool]$chkMatch.Checked
+            $lblSaveInfo.Text = 'Saved. The next Scan uses these values.'
+        }
+        $btnSave.Add_Click($onSave)
+
+        $btnOk = New-Object Windows.Forms.Button
+        $btnOk.Text     = 'Close'
+        $btnOk.Size     = New-Object Drawing.Size(90, 30)
+        $btnOk.Location = New-Object Drawing.Point(714, 578)
+        $btnOk.Anchor   = 'Bottom,Right'
+        $btnOk.Add_Click({ $dlg.Close() })
+        $dlg.Controls.Add($btnOk)
+        $dlg.AcceptButton = $btnSave
+        $dlg.CancelButton = $btnOk
+        # Start with the cursor in the score box, so the long text is not shown as selected.
+        $dlg.Add_Shown({ $txtScore.Select() })
+
+        [void]$dlg.ShowDialog($script:ui.Form)
+        $dlg.Dispose()
+    }
+
     $ui.Scan = $onScan
     $btnScan.Add_Click($onScan)
     $btnBrowse.Add_Click($onBrowse)
@@ -687,12 +1085,29 @@ function Show-Gui {
     $btnAll.Add_Click($onCheckAll)
     $btnNone.Add_Click($onCheckNone)
     $btnLog.Add_Click($onOpenLog)
+    $btnSettings.Add_Click($onSettings)
     $btnClose.Add_Click($onClose)
     $form.AcceptButton = $btnScan
 
     [void]$form.ShowDialog()
     $form.Dispose()
 }
+
+# the packaged .exe has no console, so this can fail there
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+# A packaged .exe (ps2exe -noConsole) has no console window at all
+if (-not ('Win32.Con' -as [type])) {
+    Add-Type -Namespace Win32 -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();'
+}
+$consoleWindow = [IntPtr]::Zero
+try { $consoleWindow = [Win32.Con]::GetConsoleWindow() } catch {}
+
+# True only when a real console is attached. Redirected output has no cursor and no keys.
+$hasConsole = $false
+try { $null = [Console]::KeyAvailable; $null = [Console]::SetCursorPosition(0, 0); $hasConsole = $true } catch { $hasConsole = $false }
+$consoleWidth = 0
+if ($hasConsole) { try { $consoleWidth = [Console]::WindowWidth } catch { $consoleWidth = 0 } }
 
 # ---- window or text mode: the window needs a desktop and free input and output ----
 $gui = $false
@@ -714,10 +1129,13 @@ if ($gui) {
     return
 }
 
+# the text mode needs the banner size before the first screen
+Initialize-Banner
+
 # ================= Step 1: choose which file names to read =================
 Clear-Screen
 Draw-Banner
-if ($hasConsole) { [Console]::SetCursorPosition(0, $bannerRows) }
+if ($hasConsole) { [Console]::SetCursorPosition(0, $script:bannerRows) }
 Write-Host "Which video names should be read?" -ForegroundColor Cyan
 Write-Host "  [A] All languages - Arabic and others   (default, press Enter)"
 Write-Host "  [R] Arabic names only"
@@ -742,7 +1160,7 @@ $subUnmatched = @($scan.SubUnmatched)
 function Show-Plan([int]$pg) {
     Clear-Screen
     Draw-Banner
-    if ($hasConsole) { [Console]::SetCursorPosition(0, $bannerRows) }
+    if ($hasConsole) { [Console]::SetCursorPosition(0, $script:bannerRows) }
     Write-Host "Filter: $modeName   |   Videos read: $($scan.Videos)   |   Skipped by filter: $skipped" -ForegroundColor Cyan
     foreach ($n in ($noMatch | Select-Object -First 3)) { Write-Host ("No matching folder: " + (Cut $n 70)) -ForegroundColor DarkGray }
     if ($noMatch.Count -gt 3) { Write-Host "... and $($noMatch.Count - 3) more without a folder" -ForegroundColor DarkGray }
@@ -756,7 +1174,10 @@ function Show-Plan([int]$pg) {
     for ($i = $start; $i -le $end; $i++) {
         $p = $plan[$i]
         $x = ''; if ($p.IsSub) { $x = ' [sub only]' } elseif ($p.Extra.Count -gt 0) { $x = " +$($p.Extra.Count)" }
-        Write-Host ("{0,3}. [{1}%] {2}  ->  {3}{4}" -f ($i + 1), $p.Score, (Cut $p.Video.Name 36), (Cut $p.Folder.Name 36), $x) -ForegroundColor Yellow
+        $scoreTag = "[$($p.Score)%]"
+        $folderName = $p.Folder.Name
+        if ($p.IsNew) { $scoreTag = '[new]'; $folderName = $p.Folder.Name + ' (new folder)' }
+        Write-Host ("{0,3}. {1} {2}  ->  {3}{4}" -f ($i + 1), $scoreTag, (Cut $p.Video.Name 36), (Cut $folderName 36), $x) -ForegroundColor Yellow
     }
 }
 
@@ -810,6 +1231,7 @@ elseif ($plan.Count -gt 0) {
 
 Write-Host "`nPress any key to close..." -ForegroundColor DarkGray
 [void](Wait-Key)
+
 
 } catch {
     $errText = $_.Exception.Message

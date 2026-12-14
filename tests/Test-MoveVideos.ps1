@@ -76,7 +76,7 @@ function Invoke-Case([string]$Dir, [string]$InputText, [switch]$Bat, [string]$Wo
 }
 
 function Get-LogFile([string]$Dir) {
-    @(Get-ChildItem -LiteralPath $Dir -Filter 'move_log_*.txt' -File)
+    @(Get-ChildItem -LiteralPath $Dir -Filter 'move_log_*.txt' -File -Recurse)
 }
 
 function Get-LineInfo([string]$Path) {
@@ -103,20 +103,22 @@ New-File $d 'Best Movies 2024.mp4' | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
 New-File $d 'Best Movies 2024.en.srt' | Out-Null
 New-File $d 'Best Movies 2024.jpg' | Out-Null
+New-File $d '[Arabic] Best Movies 2024 [site.com].srt' | Out-Null
 $r = Invoke-Case $d "`nY`n`n`n"
 Check 'exit code 0' ($r.Exit -eq 0) ("exit " + $r.Exit + ' :: ' + $r.Text)
 Check 'no "handle is invalid" error' (-not ($r.Text -match 'handle is invalid')) $r.Text
 Check 'match score is 83% (average of both sides)' ($r.Text -match '\[83%\]') $r.Text
 Check 'video moved into the folder' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
 Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
-Check 'image stayed in the main folder' (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024.jpg'))
+Check 'image moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.jpg'))
+Check 'subtitle with extra tags moved' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\[Arabic] Best Movies 2024 [site.com].srt'))
 Check 'script itself was not moved' (Test-Path -LiteralPath (Join-Path $d 'move_videos.ps1'))
 Check 'screen shows 1 video moved' ($r.Text -match 'Videos moved: 1') $r.Text
 $logs = Get-LogFile $d
 Check 'log file written' ($logs.Count -eq 1)
 $movedLines = 0
 if ($logs.Count -eq 1) { $movedLines = @(Get-Content -LiteralPath $logs[0].FullName | Where-Object { $_ -like 'MOVED*' }).Count }
-Check 'log has 2 MOVED lines (video + subtitle)' ($movedLines -eq 2) ("lines: " + $movedLines)
+Check 'log has 4 MOVED lines (video, subtitle, image, tagged subtitle)' ($movedLines -eq 4) ("lines: " + $movedLines)
 
 # ---------------------------------------------------------------- 2. started from another working directory
 Write-Host '2. started from another working directory' -ForegroundColor Cyan
@@ -156,21 +158,29 @@ Check 'long folder stayed empty' (-not (Test-Path -LiteralPath (Join-Path $d 'Be
 $d = New-Case 'score below threshold'
 New-File $d 'Best Movies 2024.mp4' | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies 2024 Extra Clip More Words') | Out-Null
-$r = Invoke-Case $d "`n`n`n"
-Check 'folder at 71% is rejected' ($r.Text -match 'No matching folder') $r.Text
-Check 'nothing moved below the threshold' (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024.mp4'))
+$r = Invoke-Case $d "`nY`n`n`n"
+Check 'folder at 71% is not used' (-not (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024 Extra Clip More Words\Best Movies 2024.mp4'))) $r.Text
+Check 'a new folder is made below the threshold' (Test-Path -LiteralPath (Join-Path $d 'Best Movies 2024\Best Movies 2024.mp4')) $r.Text
+Check 'the screen marks the new folder' ($r.Text -match '\[new\]') $r.Text
 
-# ---------------------------------------------------------------- 5. a subtitle never moves without its video
-Write-Host '5. subtitle stays when its video stays' -ForegroundColor Cyan
-$d = New-Case 'orphan subtitles'
+# ---------------------------------------------------------------- 5. a video with no folder gets its own folder
+Write-Host '5. a video with no folder gets its own folder' -ForegroundColor Cyan
+$d = New-Case 'new folder'
 New-File $d 'Alpha.mp4' | Out-Null
 New-File $d 'Alpha.en.srt' | Out-Null
 New-File $d 'Beta.srt' | Out-Null
-$r = Invoke-Case $d "`n`n`n"
-Check 'shows "Nothing to move"' ($r.Text -match 'Nothing to move') $r.Text
-Check 'subtitle of the unmoved video stayed' (Test-Path -LiteralPath (Join-Path $d 'Alpha.en.srt'))
-Check 'subtitle with no video anywhere stayed' (Test-Path -LiteralPath (Join-Path $d 'Beta.srt'))
-Check 'no log file written (no move)' ((Get-LogFile $d).Count -eq 0)
+$r = Invoke-Case $d "`nY`n`n`n"
+Check 'exit code 0' ($r.Exit -eq 0) ("exit " + $r.Exit + ' :: ' + $r.Text)
+Check 'video moved into the new folder' (Test-Path -LiteralPath (Join-Path $d 'Alpha\Alpha.mp4')) $r.Text
+Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Alpha\Alpha.en.srt')) $r.Text
+Check 'subtitle with no video anywhere stayed' (Test-Path -LiteralPath (Join-Path $d 'Beta.srt')) $r.Text
+$newLog = Get-LogFile $d
+Check 'log file written' ($newLog.Count -eq 1)
+Check 'log is inside the new folder' (($newLog.Count -eq 1) -and ($newLog[0].DirectoryName -eq (Join-Path $d 'Alpha'))) ($newLog | ForEach-Object { $_.FullName })
+Check 'no log in the scanned folder' ((Get-ChildItem -LiteralPath $d -Filter 'move_log_*.txt' -File).Count -eq 0)
+$madeLines = 0
+if ($newLog.Count -eq 1) { $madeLines = @(Get-Content -LiteralPath $newLog[0].FullName | Where-Object { $_ -like 'MADE*' }).Count }
+Check 'log has 1 MADE line' ($madeLines -eq 1) ("lines: " + $madeLines)
 
 # ---------------------------------------------------------------- 6. subtitle joins a video already in a folder
 Write-Host '6. subtitle moves alone only to a folder that holds its video' -ForegroundColor Cyan
@@ -281,6 +291,17 @@ public static class MvWin {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, string l);
+    public static IntPtr Top(uint target, string title) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var t = new StringBuilder(256); GetWindowText(h, t, 256);
+            if (pid == target && t.ToString() == title) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
     public static IntPtr Dialog(uint target) {
         IntPtr found = IntPtr.Zero;
         EnumWindows(delegate(IntPtr h, IntPtr l) {
@@ -336,8 +357,10 @@ public static class MvWin {
         $yes = [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', '&Yes')
         Check 'window asks before it moves' ($yes -ne [IntPtr]::Zero)
         [void][MvWin]::PostMessage($yes, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-        Start-Sleep -Seconds 3
-        Check 'video moved from the window' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
+        # wait for the files (the window can be slow when the machine is busy)
+        $videoIn = Join-Path $d 'Best Movies\Best Movies 2024.mp4'
+        for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $videoIn); $i++) { Start-Sleep -Milliseconds 500 }
+        Check 'video moved from the window' (Test-Path -LiteralPath $videoIn)
         Check 'subtitle moved with the video' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
         Check 'log file written from the window' ((Get-LogFile $d).Count -eq 1)
 
@@ -354,6 +377,60 @@ public static class MvWin {
             [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
             $closed = $p.WaitForExit(8000)
         }
+        Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
+    }
+    if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }
+    Start-Sleep -Milliseconds 500
+}
+
+# ---------------------------------------------------------------- 12. the settings page changes the score
+Write-Host '12. the settings page changes the minimum score' -ForegroundColor Cyan
+if (-not [Environment]::UserInteractive) {
+    Write-Host '  SKIP  no desktop session' -ForegroundColor DarkGray
+} else {
+    $d = New-Case 'settings score'
+    New-File $d 'Alpha Beta Gamma Delta.mp4' | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $d 'Alpha') | Out-Null
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','move_videos.ps1','-Gui' -WorkingDirectory $d -PassThru
+    $h = [IntPtr]::Zero
+    for ($i = 0; $i -lt 60 -and $h -eq [IntPtr]::Zero; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (-not $p.HasExited) { $p.Refresh(); if ($p.MainWindowTitle -eq 'Move Videos and Subtitles') { $h = $p.MainWindowHandle } }
+    }
+    Start-Sleep -Seconds 3   # the window exists before its controls are added
+    Check 'window opens' ($h -ne [IntPtr]::Zero) 'no window after 15 seconds'
+    if ($h -ne [IntPtr]::Zero) {
+        $btn = [MvWin]::Child($h, 'BUTTON', 'Settings')
+        Check 'window has the Settings button' ($btn -ne [IntPtr]::Zero)
+        [void][MvWin]::PostMessage($btn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        $dlg = [IntPtr]::Zero
+        for ($i = 0; $i -lt 40 -and $dlg -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep -Milliseconds 250
+            $dlg = [MvWin]::Top([uint32]$p.Id, 'Settings')
+        }
+        Check 'settings window opens' ($dlg -ne [IntPtr]::Zero)
+        if ($dlg -ne [IntPtr]::Zero) {
+            Start-Sleep -Seconds 2   # the window exists before its controls are added
+            Check 'how-it-works page is there' ([MvWin]::HasText($dlg, 'How the program works'))
+            $score = [MvWin]::Child($dlg, 'EDIT', '75')
+            Check 'score box shows 75' ($score -ne [IntPtr]::Zero)
+            Check 'picture box lists the picture extensions' (-not ([MvWin]::Child($dlg, 'EDIT', '.jpg .jpeg .png .webp .bmp .gif .tif .tiff') -eq [IntPtr]::Zero))
+            Check 'settings has the name-score rule' ([MvWin]::HasText($dlg, 'Match subtitles and pictures by name score'))
+            Check 'settings has the new-folder rule' ([MvWin]::HasText($dlg, 'Make a folder when no folder matches'))
+            Check 'settings has the score box' ([MvWin]::HasText($dlg, 'Minimum match score (1-100):'))
+            if ($score -ne [IntPtr]::Zero) { [void][MvWin]::SendMessage($score, 0x000C, [IntPtr]::Zero, '60') }
+            [void][MvWin]::PostMessage([MvWin]::Child($dlg, 'BUTTON', 'Save'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 800
+            [void][MvWin]::PostMessage([MvWin]::Child($dlg, 'BUTTON', 'Close'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 800
+            Check 'settings window closes' ([MvWin]::Top([uint32]$p.Id, 'Settings') -eq [IntPtr]::Zero)
+        }
+        [void][MvWin]::PostMessage([MvWin]::Child($h, 'BUTTON', 'Scan'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Seconds 3
+        Check '60% now finds a 62% match' ([MvWin]::HasText($h, '1 match(es) ready'))
+        [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+        $closed = $p.WaitForExit(15000)
+        if (-not $closed) { [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero); $closed = $p.WaitForExit(8000) }
         Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
     }
     if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }

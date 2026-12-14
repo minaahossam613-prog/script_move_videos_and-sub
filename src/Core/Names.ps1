@@ -1,0 +1,57 @@
+# Unifies Arabic letter variants and removes diacritics (uses \u codes so the file encoding never matters)
+function Normalize-Text([string]$s) {
+    $s = $s.ToLower()
+    $s = $s -replace '[\u064B-\u065F\u0670\u0640]', ''
+    $s = $s -replace '[\u0623\u0625\u0622]', [string][char]0x0627   # alef variants -> alef
+    $s = $s -replace '\u0629', [string][char]0x0647                 # teh marbuta -> heh
+    $s = $s -replace '\u0649', [string][char]0x064A                 # alef maksura -> yeh
+    $s
+}
+
+function Get-Tokens([string]$s) {
+    [regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value } | Select-Object -Unique
+}
+
+# Comparable "key" of a name: normalized words only (ignores punctuation, case, Arabic letter variants)
+function Get-Key([string]$s) {
+    ([regex]::Matches((Normalize-Text $s), '[\p{L}\p{N}]+') | ForEach-Object { $_.Value }) -join ' '
+}
+
+# Folder name for a video that has no matching folder.
+# Drops tags in brackets ([Arabic], (1080p), {x}), turns dots and underscores into spaces,
+# removes characters that a folder name can not hold, and keeps the words in their order.
+function Get-FolderName([string]$fileName) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($fileName)
+    $name = $name -replace '\[[^\]]*\]', ' '
+    $name = $name -replace '\([^\)]*\)', ' '
+    $name = $name -replace '\{[^\}]*\}', ' '
+    $name = $name -replace '[._]+', ' '
+    $name = $name -replace '[<>:"/\\|?*]', ' '
+    $name = $name -replace '\s+', ' '
+    $name = $name.Trim(' ', '.', ',', ';', '-', '_')
+    if ($name.Length -gt 120) {
+        $name = $name.Substring(0, 120)
+        $cut = $name.LastIndexOf(' ')
+        if ($cut -gt 20) { $name = $name.Substring(0, $cut) }
+        $name = $name.TrimEnd(' ', '.', ',', ';', '-', '_')
+    }
+    if (-not $name) { $name = 'New folder' }
+    $name
+}
+
+# Every video name a file could belong to: its name without extension,
+# and the same minus up to 2 trailing language tags  (Video.en.forced.srt -> Video.en.forced / Video.en / Video)
+function Get-Stems([string]$fileName) {
+    $stem = [IO.Path]::GetFileNameWithoutExtension($fileName)
+    $list = @($stem)
+    for ($i = 0; $i -lt 2; $i++) {
+        $dot = $stem.LastIndexOf('.')
+        if ($dot -lt 1) { break }
+        $tail = $stem.Substring($dot + 1)
+        if ($tail.Length -gt 12 -or $tail -match '\s') { break }
+        $stem = $stem.Substring(0, $dot)
+        $list += $stem
+    }
+    $list
+}
+
