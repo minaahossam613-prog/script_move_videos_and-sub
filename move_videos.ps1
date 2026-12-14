@@ -654,7 +654,8 @@ function Close-Log {
 # Errors are returned as objects; the UI prints them (plan 1.4).
 # -DryRun (plan 3.7): count and log only. No file and no folder is touched on disk.
 # $CancelCheck (plan 3.3): scriptblock that returns $true to stop between plan items.
-function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck) {
+# $OnProgress (plan 3.3 fix): scriptblock (done, total) called as the move goes.
+function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck, $OnProgress) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
     $cancelled = $false
     $errors = New-Object System.Collections.Generic.List[object]
@@ -671,6 +672,7 @@ function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck
             break
         }
         $item = $planList[$idx]
+        if ($OnProgress) { & $OnProgress ($idx + 1) $planList.Count }
         if ($DryRun) {
             $dryExtra = @($item.Extra).Count
             Write-Log ("DRY     " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
@@ -839,6 +841,167 @@ function Remove-SettingsFile([string]$filePath) {
     if (-not $filePath) { $filePath = Get-SettingsPath }
     try { Remove-Item -LiteralPath $filePath -Force -ErrorAction Stop } catch {}
     try { if (Test-Path -LiteralPath $filePath) { [IO.File]::Delete((Get-LongPath $filePath)) } } catch {}
+}
+
+# ================= Background scan and move (plan 3.3) =================
+# The scan and the move run in a new runspace on a thread-pool thread, so the window
+# never stops answering. Progress comes back through an object that both threads can
+# see (a Synchronized hashtable). Cancel sets a flag the worker reads between files,
+# so a file that is already moving finishes first, and the rest stays put.
+# The worker script is built from the live function texts, so this file always runs
+# the same code as the foreground path, with no second copy to keep in step.
+
+# A token the UI thread sets and the worker thread reads.
+function New-CancelToken {
+    $t = [hashtable]::Synchronized(@{ Requested = $false; Done = 0; Total = 0; IsFinished = $false; Error = $null })
+    return $t
+}
+
+function Request-Cancel($token) {
+    if ($token) { $token.Requested = $true }
+}
+
+function Test-CancelRequested($token) {
+    if (-not $token) { return $false }
+    return [bool]$token.Requested
+}
+
+# The function texts the worker needs, in load order. The window uses the same list
+# when it built inlines the core files, so the worker behaves like the foreground.
+$script:CoreFunctionNames = @(
+    'Normalize-Text', 'Get-Tokens', 'Get-ScoreTokens', 'Get-Key', 'Get-FolderName', 'Get-Stems',
+    'Get-MatchScore', 'Test-Lang', 'Get-CompanionMatches', 'Get-Companions', 'Resolve-CompanionOverlaps',
+    'Get-ScanResult',
+    'Get-LongPath', 'New-FolderLong', 'Move-Long', 'Open-Log', 'Start-Log', 'Write-Log', 'Move-LogToFolder', 'Close-Log', 'Invoke-Move',
+    'Get-SettingsPath', 'Save-Settings', 'Reset-ConfigToDefaults', 'Load-Settings', 'Get-LastFolder', 'Set-LastFolder', 'Remove-SettingsFile'
+)
+
+function Get-FunctionDefText([string]$name) {
+    $cmd = Get-Command $name -ErrorAction SilentlyContinue
+    if (-not $cmd) { return $null }
+    $sb = $cmd.ScriptBlock
+    $text = $sb.ToString()
+    # Put the params inside the function header: function Name(params) { body }
+    # The scriptblock text opens with the param block, so the header takes the params
+    # from the first '(' to its matching ')' and the rest is the body.
+    $open = $text.IndexOf('(')
+    if ($open -lt 0 -or $text -notmatch '^\s*param\s*\(') {
+        return ('function ' + $name + ' { ' + $text + ' }')
+    }
+    $depth = 0; $close = -1
+    for ($i = $open; $i -lt $text.Length; $i++) {
+        if ($text[$i] -eq '(') { $depth++ }
+        elseif ($text[$i] -eq ')') { $depth--; if ($depth -eq 0) { $close = $i; break } }
+    }
+    if ($close -lt 0) { return ('function ' + $name + ' ' + $text) }
+    $params = $text.Substring($open, $close - $open + 1)
+    $rest = $text.Substring($close + 1).TrimStart()
+    # Strip a leading param block already present, then wrap the rest as the body.
+    if ($rest.StartsWith('param')) {
+        $o2 = $rest.IndexOf('('); $d2 = 0; $c2 = -1
+        for ($j = $o2; $j -lt $rest.Length; $j++) {
+            if ($rest[$j] -eq '(') { $d2++ }
+            elseif ($rest[$j] -eq ')') { $d2--; if ($d2 -eq 0) { $c2 = $j; break } }
+        }
+        if ($c2 -ge 0) { $rest = $rest.Substring($c2 + 1).TrimStart() }
+    }
+    return ('function ' + $name + $params + ' { ' + $rest + ' }')
+}
+
+# The whole worker preamble: the live Config object plus every function text.
+# $script:Config is copied into the runspace session state before the script runs.
+function Get-WorkerScriptText {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    [void]$parts.Add('$ErrorActionPreference = ''Stop''')
+    [void]$parts.Add('$script:Config = $inputConfig')
+    [void]$parts.Add('$env:BATDIR = $inputBatDir')
+    [void]$parts.Add('$env:BATFILE = $inputBatFile')
+    [void]$parts.Add('$script:logPath = $null')
+    [void]$parts.Add('$script:logWriter = $null')
+    [void]$parts.Add('$script:logFallbackFolder = $null')
+    [void]$parts.Add('$script:logStarted = $false')
+    foreach ($n in $script:CoreFunctionNames) {
+        $def = Get-FunctionDefText $n
+        if ($def) { [void]$parts.Add($def) }
+    }
+    return ($parts -join "`n")
+}
+
+# The work body the window runs for a scan. It reads the inputs from session
+# variables set by Start-BackgroundWork, so no param block is needed.
+$script:ScanWorkBody = @'
+$script:Config = $inputConfig
+$env:BATDIR = $inputBatDir
+$env:BATFILE = $inputBatFile
+$tok = $inputToken
+$onProg = { param($done, $total) $tok.Done = $done; $tok.Total = $total }
+$cancelCheck = { [bool]$tok.Requested }
+Get-ScanResult $inputPath $inputMode $onProg $cancelCheck
+'@
+
+# The work body for a move (real or dry). $inputPlan carries the chosen items.
+$script:MoveWorkBody = @'
+$script:Config = $inputConfig
+$env:BATDIR = $inputBatDir
+$env:BATFILE = $inputBatFile
+$tok = $inputToken
+$onProg = { param($done, $total) $tok.Done = $done; $tok.Total = $total }
+$cancelCheck = { [bool]$tok.Requested }
+if ($inputDryRun) {
+    Invoke-Move $inputPlan $inputPath -DryRun $cancelCheck $onProg
+} else {
+    Invoke-Move $inputPlan $inputPath -DryRun:$false $cancelCheck $onProg
+}
+'@
+
+# Starts work on a thread-pool thread. Returns a handle:
+# @{ Token; PowerShell; Runspace; Async; Job }
+# $workScript is the body that calls the core functions, with $inputConfig, $inputToken,
+# $inputPlan, $inputPath, $inputMode, $inputDryRun in scope when it runs.
+function Start-BackgroundWork([string]$workScript, $planValue, [string]$pathValue, [string]$modeValue, [bool]$dryRunValue) {
+    $token = New-CancelToken
+    $rs = [runspacefactory]::CreateRunspace([runspacefactory]::CreateRunspace().RunspaceConfiguration)
+    try { $rs.Open() } catch { $rs.Close(); throw }
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $preamble = Get-WorkerScriptText
+    $batDir = $env:BATDIR
+    $batFile = $env:BATFILE
+    $ps.Runspace.SessionStateProxy.SetVariable('inputConfig', $script:Config)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputToken', $token)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputPlan', $planValue)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputPath', $pathValue)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputMode', $modeValue)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputDryRun', $dryRunValue)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputBatDir', $batDir)
+    $ps.Runspace.SessionStateProxy.SetVariable('inputBatFile', $batFile)
+    $ps.Runspace.SessionStateProxy.SetVariable('token', $token)
+    [void]$ps.AddScript($preamble + "`n" + $workScript)
+    $async = $ps.BeginInvoke()
+    return [pscustomobject]@{ Token = $token; PowerShell = $ps; Runspace = $rs; Async = $async }
+}
+
+# Polls one handle. -Wait blocks. Returns @{ Finished; Error; Output }.
+function Get-BackgroundResult($handle, [switch]$Wait) {
+    if (-not $handle) { return [pscustomobject]@{ Finished = $true; Error = $null; Output = $null } }
+    if ($Wait) { while (-not $handle.Async.IsCompleted) { Start-Sleep -Milliseconds 10 } }
+    if (-not $handle.Async.IsCompleted) {
+        return [pscustomobject]@{ Finished = $false; Error = $null; Output = $null }
+    }
+    $output = $null; $err = $null
+    try { $output = @($handle.PowerShell.EndInvoke($handle.Async)) } catch { $err = $_.Exception.Message }
+    if ($handle.PowerShell.Streams.Error.Count -gt 0 -and -not $err) {
+        $err = ($handle.PowerShell.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; '
+    }
+    return [pscustomobject]@{ Finished = $true; Error = $err; Output = $output }
+}
+
+function Stop-BackgroundWork($handle) {
+    if (-not $handle) { return }
+    try { if (-not $handle.Async.IsCompleted) { $handle.PowerShell.Stop() } } catch {}
+    try { $handle.PowerShell.Dispose() } catch {}
+    try { $handle.Runspace.Close() } catch {}
+    try { $handle.Runspace.Dispose() } catch {}
 }
 
 # ================= Texts: the long messages of the window in one place =================
@@ -1054,6 +1217,8 @@ function Show-Gui {
 
     Load-Settings
     $script:cancelRequested = $false
+    $script:bgHandle = $null   # plan 3.3: the background scan/move handle (null when idle)
+    $script:workTimer = $null
 
     $ui = @{}
     $script:ui = $ui
@@ -1202,6 +1367,38 @@ function Show-Gui {
     $bannerTimer.Enabled = $false
     $ui.ProgressTimer = $bannerTimer
 
+    # Plan 3.3: the worker timer. It reads the background token (done/total) and
+    # paints the bar, so the window keeps answering while the scan/move runs.
+    $workTimer = New-Object Windows.Forms.Timer
+    $workTimer.Interval = 100
+    $script:workTimer = $workTimer
+    $ui.WorkTimer = $workTimer
+    $workTimer.Add_Tick({
+        $h = $script:bgHandle
+        if (-not $h) { return }
+        $u = $script:ui
+        try {
+            $tok = $h.Token
+            if ($tok.Total -gt 0) {
+                if ($u.ProgressBar.Maximum -ne $tok.Total) { $u.ProgressBar.Maximum = $tok.Total }
+                $u.ProgressBar.Value = [math]::Min([int]$tok.Done, $u.ProgressBar.Maximum)
+            }
+            $res = Get-BackgroundResult $h
+            if (-not $res.Finished) { return }
+            # The worker is done. Stop the poll timer and hand the result to the closer.
+            # When the user closed the window, skip the result message and close.
+            $workTimer.Stop()
+            $closer = $script:bgCloser
+            $script:bgHandle = $null
+            $script:bgCloser = $null
+            if (-not $script:closingAfterStop) {
+                if ($closer) { & $closer $res $h }
+            } else {
+                try { $form.Close() } catch {}
+            }
+        } catch {}
+    })
+
     $prog = New-Object Windows.Forms.ProgressBar
     $prog.Location = New-Object Drawing.Point(14, 506)
     $prog.Size     = New-Object Drawing.Size(936, 16)
@@ -1289,6 +1486,79 @@ function Show-Gui {
     $form.Controls.Add($btnSettings)
 
     # ---- actions ----
+    # Starts one background job and finishes $closer(result, handle) on the UI thread
+    # when the worker ends. The window stays alive in between (plan 3.3).
+    $startBg = {
+        param($workBody, $planValue, $pathValue, $modeValue, $dryRunValue, $closer)
+        $u = $script:ui
+        if ($script:bgHandle) { return }
+        try {
+            $h = Start-BackgroundWork $workBody $planValue $pathValue $modeValue $dryRunValue
+        } catch {
+            [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
+            return
+        }
+        $script:bgHandle = $h
+        $script:bgCloser = $closer
+        $u.BtnCancel.Enabled = $true
+        $script:workTimer.Start()
+    }
+    $ui.StartBg = $startBg
+
+    $closeScan = {
+        param($res, $h)
+        $u = $script:ui
+        $u.BtnScan.Enabled = $true
+        $u.BtnBrowse.Enabled = $true
+        $u.BtnCancel.Enabled = $false
+        try { Stop-BackgroundWork $h } catch {}
+        if ($res.Error) {
+            $u.LblInfo.Text = ''
+            if ($res.Error -match 'cancelled') {
+                $u.LblStatus.Text = 'Scan cancelled. Nothing moved.'
+            } else {
+                $u.LblStatus.Text = 'Could not read the folder.'
+                [Windows.Forms.MessageBox]::Show($res.Error, 'Move Videos', 'OK', 'Error') | Out-Null
+            }
+            return
+        }
+        $scan = $null
+        if ($res.Output -and @($res.Output).Count -ge 1) { $scan = @($res.Output)[0] }
+        if (-not $scan) {
+            $u.LblStatus.Text = 'Could not read the folder.'
+            $u.LblInfo.Text = ''
+            return
+        }
+        $script:lastScan = $scan
+        foreach ($item in $scan.Plan) {
+            $extra = ''
+            if ($item.IsSub) { $extra = 'sub only' } elseif ($item.Extra.Count -gt 0) { $extra = '+' + $item.Extra.Count }
+            $scoreText = [string]$item.Score + '%'
+            if ($item.IsNew) { $scoreText = 'new' }
+            elseif ($item.Tie) { $scoreText = 'tie' }   # plan 2.2: click the row to pick a folder
+            $row = New-Object Windows.Forms.ListViewItem([string]$item.Video.Name)
+            [void]$row.SubItems.Add([string]$item.Folder.Name)
+            [void]$row.SubItems.Add($scoreText)
+            [void]$row.SubItems.Add($extra)
+            $row.Tag = $item
+            $row.Checked = $true
+            [void]$u.Lv.Items.Add($row)
+        }
+        $u.LblInfo.Text = "Folder: $($scan.Path)`r`nVideos read: $($scan.Videos)   |   Skipped by filter: $($scan.Skipped)   |   Folders: $($scan.Folders)   |   Subtitle files: $($scan.SubFiles) (will move: $($scan.SubWillMove))"
+        Set-LastFolder $scan.Path
+        try { Save-Settings } catch {}
+        $newCount = @($scan.Plan | Where-Object { $_.IsNew }).Count
+        $newText = ''
+        if ($newCount -gt 0) { $newText = " $newCount new folder(s) will be made." }
+        if ($scan.Plan.Count -eq 0) {
+            $u.LblStatus.Text = 'Nothing to move.'
+        } elseif ($scan.NoMatch.Count -gt 0) {
+            $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText $($scan.NoMatch.Count) video(s) have no matching folder. Clear the ticks you do not want, then press Move checked."
+        } else {
+            $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText Clear the ticks you do not want, then press Move checked."
+        }
+    }
+
     $onScan = {
         $u = $script:ui
         $path = $u.TxtFolder.Text.Trim()
@@ -1296,67 +1566,16 @@ function Show-Gui {
             [Windows.Forms.MessageBox]::Show('Choose a folder first.', 'Move Videos', 'OK', 'Warning') | Out-Null
             return
         }
+        if ($script:bgHandle) { return }
         $mode = 'A'
         if ($u.RbArabic.Checked) { $mode = 'R' } elseif ($u.RbOther.Checked) { $mode = 'E' }
-        $script:cancelRequested = $false
         $u.BtnScan.Enabled = $false
-        $u.BtnCancel.Enabled = $true
+        $u.BtnBrowse.Enabled = $false
         $u.Lv.Items.Clear()
         $u.LblStatus.Text = 'Reading the folder...'
         $u.ProgressBar.Value = 0
         $u.ProgressBar.Maximum = 100
-        [Windows.Forms.Application]::DoEvents()
-        $onProg = {
-            param($done, $total)
-            if ($total -gt 0) {
-                if ($u.ProgressBar.Maximum -ne $total) { $u.ProgressBar.Maximum = $total }
-                $u.ProgressBar.Value = [math]::Min($done, $u.ProgressBar.Maximum)
-            }
-            [Windows.Forms.Application]::DoEvents()
-        }
-        $cancelCheck = { [bool]$script:cancelRequested }
-        try {
-            $scan = Get-ScanResult $path $mode $onProg $cancelCheck
-            $script:lastScan = $scan
-            foreach ($item in $scan.Plan) {
-                $extra = ''
-                if ($item.IsSub) { $extra = 'sub only' } elseif ($item.Extra.Count -gt 0) { $extra = '+' + $item.Extra.Count }
-                $scoreText = [string]$item.Score + '%'
-                if ($item.IsNew) { $scoreText = 'new' }
-                elseif ($item.Tie) { $scoreText = 'tie' }   # plan 2.2: click the row to pick a folder
-                $row = New-Object Windows.Forms.ListViewItem([string]$item.Video.Name)
-                [void]$row.SubItems.Add([string]$item.Folder.Name)
-                [void]$row.SubItems.Add($scoreText)
-                [void]$row.SubItems.Add($extra)
-                $row.Tag = $item
-                $row.Checked = $true
-                [void]$u.Lv.Items.Add($row)
-            }
-            $u.LblInfo.Text = "Folder: $($scan.Path)`r`nVideos read: $($scan.Videos)   |   Skipped by filter: $($scan.Skipped)   |   Folders: $($scan.Folders)   |   Subtitle files: $($scan.SubFiles) (will move: $($scan.SubWillMove))"
-            Set-LastFolder $scan.Path
-            try { Save-Settings } catch {}
-            $newCount = @($scan.Plan | Where-Object { $_.IsNew }).Count
-            $newText = ''
-            if ($newCount -gt 0) { $newText = " $newCount new folder(s) will be made." }
-            if ($scan.Plan.Count -eq 0) {
-                $u.LblStatus.Text = 'Nothing to move.'
-            } elseif ($scan.NoMatch.Count -gt 0) {
-                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText $($scan.NoMatch.Count) video(s) have no matching folder. Clear the ticks you do not want, then press Move checked."
-            } else {
-                $u.LblStatus.Text = "$($scan.Plan.Count) match(es) ready.$newText Clear the ticks you do not want, then press Move checked."
-            }
-        } catch {
-            $u.LblInfo.Text = ''
-            if ($_.Exception.Message -match 'cancelled') {
-                $u.LblStatus.Text = 'Scan cancelled. Nothing moved.'
-            } else {
-                $u.LblStatus.Text = 'Could not read the folder.'
-                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
-            }
-        } finally {
-            $u.BtnScan.Enabled = $true
-            $u.BtnCancel.Enabled = $false
-        }
+        & $script:ui.StartBg $script:ScanWorkBody $null $path $mode $false $closeScan
     }
 
     $onTiePick = {
@@ -1442,74 +1661,91 @@ function Show-Gui {
             return
         }
         if ($dryRun) {
-            $script:cancelRequested = $false
-            $cancelCheck = { [bool]$script:cancelRequested }
             $u.BtnDry.Enabled = $false
-            $u.BtnCancel.Enabled = $true
             $u.LblStatus.Text = 'Checking without moving...'
             $u.ProgressBar.Value = 0
             $u.ProgressBar.Maximum = 100
-            [Windows.Forms.Application]::DoEvents()
-            try {
-                $res = Invoke-Move $chosen $script:lastScan.Path -DryRun $cancelCheck
-                $planned = $res.Ok + $res.ExtraOk
-                $msg = "Dry run: nothing moved.`r`n`r`nPlanned videos: $($res.Ok)   Planned extra files: $($res.ExtraOk)"
-                if ($res.Cancelled) { $msg += "`r`n`r`nCancelled before the end. $planned file(s) were planned before the stop." }
-                if ($res.LogPath) {
-                    $msg += "`r`n`r`nPlan log (DRY lines): $($res.LogPath)"
-                    $script:lastLog = $res.LogPath
-                    $u.BtnLog.Enabled = $true
+            $closeDry = {
+                param($res, $hh)
+                $uu = $script:ui
+                $uu.BtnDry.Enabled = $true
+                $uu.BtnCancel.Enabled = $false
+                $errText = $null
+                if ($res.Error) { $errText = $res.Error } else {
+                    try { Stop-BackgroundWork $hh } catch {}
+                }
+                if ($errText) {
+                    [Windows.Forms.MessageBox]::Show($errText, 'Move Videos', 'OK', 'Error') | Out-Null
+                    return
+                }
+                $rr = $null
+                if ($res.Output -and @($res.Output).Count -ge 1) { $rr = @($res.Output)[0] }
+                if (-not $rr) {
+                    [Windows.Forms.MessageBox]::Show('No result from the check.', 'Move Videos', 'OK', 'Error') | Out-Null
+                    return
+                }
+                $planned = $rr.Ok + $rr.ExtraOk
+                $msg = "Dry run: nothing moved.`r`n`r`nPlanned videos: $($rr.Ok)   Planned extra files: $($rr.ExtraOk)"
+                if ($rr.Cancelled) { $msg += "`r`n`r`nCancelled before the end. $planned file(s) were planned before the stop." }
+                if ($rr.LogPath) {
+                    $msg += "`r`n`r`nPlan log (DRY lines): $($rr.LogPath)"
+                    $script:lastLog = $rr.LogPath
+                    $uu.BtnLog.Enabled = $true
                 }
                 [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
-            } catch {
-                [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
-            } finally {
-                $u.BtnDry.Enabled = $true
-                $u.BtnCancel.Enabled = $false
             }
+            & $script:ui.StartBg $script:MoveWorkBody $chosen $script:lastScan.Path 'A' $true $closeDry
             return
         }
         $answer = [Windows.Forms.MessageBox]::Show(
             "Move $($chosen.Count) item(s)?`r`n`r`nThis MOVES the files. There is no automatic undo.`r`nUse the log file to move them back.",
             'Move Videos', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
-        $script:cancelRequested = $false
-        $cancelCheck = { [bool]$script:cancelRequested }
         $u.BtnMove.Enabled = $false
-        $u.BtnCancel.Enabled = $true
         $u.LblStatus.Text = 'Moving...'
         $u.ProgressBar.Value = 0
         $u.ProgressBar.Maximum = 100
-        [Windows.Forms.Application]::DoEvents()
-        try {
-            $res = Invoke-Move $chosen $script:lastScan.Path $false $cancelCheck
-            $msg = "Videos moved: $($res.Ok)   Failed: $($res.Fail)`r`nSubtitle/extra files moved: $($res.ExtraOk)   Failed: $($res.ExtraFail)"
-            if ($res.Cancelled) { $msg += "`r`n`r`nCancelled: the files after the stop stay where they are." }
-            if ($res.LogPath) {
-                $msg += "`r`n`r`nLog file: $($res.LogPath)"
-                $script:lastLog = $res.LogPath
-                $u.BtnLog.Enabled = $true
+        $closeMove = {
+            param($res, $hh)
+            $uu = $script:ui
+            $uu.BtnMove.Enabled = $true
+            $uu.BtnCancel.Enabled = $false
+            if ($res.Error) {
+                try { Stop-BackgroundWork $hh } catch {}
+                [Windows.Forms.MessageBox]::Show($res.Error, 'Move Videos', 'OK', 'Error') | Out-Null
+                return
             }
-            if ($res.Errors.Count -gt 0) {
-                $totalErr = $res.Errors.Count
-                $shown = @($res.Errors | Select-Object -First 8)
+            try { Stop-BackgroundWork $hh } catch {}
+            $rr = $null
+            if ($res.Output -and @($res.Output).Count -ge 1) { $rr = @($res.Output)[0] }
+            if (-not $rr) {
+                [Windows.Forms.MessageBox]::Show('No result from the move.', 'Move Videos', 'OK', 'Error') | Out-Null
+                return
+            }
+            $msg = "Videos moved: $($rr.Ok)   Failed: $($rr.Fail)`r`nSubtitle/extra files moved: $($rr.ExtraOk)   Failed: $($rr.ExtraFail)"
+            if ($rr.Cancelled) { $msg += "`r`n`r`nCancelled: the files after the stop stay where they are." }
+            if ($rr.LogPath) {
+                $msg += "`r`n`r`nLog file: $($rr.LogPath)"
+                $script:lastLog = $rr.LogPath
+                $uu.BtnLog.Enabled = $true
+            }
+            if ($rr.Errors -and $rr.Errors.Count -gt 0) {
+                $totalErr = $rr.Errors.Count
+                $shown = @($rr.Errors | Select-Object -First 8)
                 $lines = @($shown | ForEach-Object { "$($_.File): $($_.Message)" })
                 $msg += "`r`n`r`nProblems ($totalErr total):`r`n" + ($lines -join "`r`n")
                 if ($totalErr -gt $shown.Count) { $msg += "`r`n... and $($totalErr - $shown.Count) more. The full list is in the log." }
             }
             [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
             & $script:ui.Scan
-        } catch {
-            [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Move Videos', 'OK', 'Error') | Out-Null
-        } finally {
-            $u.BtnMove.Enabled = $true
-            $u.BtnCancel.Enabled = $false
         }
+        & $script:ui.StartBg $script:MoveWorkBody $chosen $script:lastScan.Path 'A' $false $closeMove
     }
     $onMove = { & $makeMove $false }
     $onDry = { & $makeMove $true }
     $onCancel = {
         $script:cancelRequested = $true
+        if ($script:bgHandle) { Request-Cancel $script:bgHandle.Token }
         if ($script:ui.LblStatus) { $script:ui.LblStatus.Text = 'Cancelling...' }
     }
 
@@ -1526,6 +1762,7 @@ function Show-Gui {
             }
         }
     }
+    # Safe close button: ask to stop the work and let FormClosing handle it.
     $onClose = { $script:ui.Form.Close() }
 
     # Settings window: the steps in the top box, the editable values below it.
@@ -1758,6 +1995,23 @@ function Show-Gui {
     $btnCancel.Add_Click($onCancel)
     $btnSettings.Add_Click($onSettings)
     $btnClose.Add_Click($onClose)
+    # Safe close: while background work runs, one click asks to stop the work and
+    # keeps the window open (the close is cancelled). The work stops within about
+    # a second, the poll timer then closes the window itself. A further click
+    # while stopping just waits.
+    # The window must never close with the worker still in the middle of a move,
+    # because the log writer would never flush its last lines.
+    $closeForm = {
+        param($sender, $e)
+        if ($script:bgHandle) {
+            $script:closingAfterStop = $true
+            Request-Cancel $script:bgHandle.Token
+            $e.Cancel = $true
+            try { $script:ui.LblStatus.Text = 'Stopping the work...' } catch {}
+        }
+    }
+    $form.Add_FormClosing($closeForm)
+
     $form.AcceptButton = $btnScan
 
     [void]$form.ShowDialog()

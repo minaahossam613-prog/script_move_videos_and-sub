@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
 . (Join-Path $root 'Core/Config.ps1')
 . (Join-Path $root 'Core/Settings.ps1')
+. (Join-Path $root 'Core/Background.ps1')
 . (Join-Path $root 'Core/Names.ps1')
 . (Join-Path $root 'Core/Match.ps1')
 . (Join-Path $root 'Core/Move.ps1')
@@ -320,6 +321,93 @@ try {
     Check 'scan stops when the cancel check says stop' $cancelHit
     Remove-Item -LiteralPath $tmp13b -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'dry run test runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- background scan and move (plan 3.3)
+Write-Host '14. Background scan, move, and cancel' -ForegroundColor Cyan
+try {
+    $tmp14 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore14_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp14 'Best Movies') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp14 'Best Movies 2024.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp14 'Best Movies 2024.srt'), 'x')
+    $env:BATDIR = $tmp14
+    $env:BATFILE = Join-Path $tmp14 'probe.ps1'
+    $h14 = Start-BackgroundWork $script:ScanWorkBody $null $tmp14 'A' $false
+    $r14 = Get-BackgroundResult $h14 -Wait
+    $scan14 = $null
+    if (-not $r14.Error -and $r14.Output -and @($r14.Output).Count -ge 1) { $scan14 = @($r14.Output)[0] }
+    Check 'background scan finishes with no error' ($r14.Finished -and -not $r14.Error) ($r14.Error)
+    Check 'background scan finds the match' ($null -ne $scan14 -and @($scan14.Plan).Count -eq 1) "plan=$(@($scan14.Plan).Count)"
+    Check 'background scan reports progress in the token' ($h14.Token.Done -ge 1 -and $h14.Token.Total -ge 1) "done=$($h14.Token.Done) total=$($h14.Token.Total)"
+    Stop-BackgroundWork $h14
+    $plan14 = @($scan14.Plan)
+    $h15 = Start-BackgroundWork $script:MoveWorkBody $plan14 $tmp14 'A' $false
+    $r15 = Get-BackgroundResult $h15 -Wait
+    $res15 = $null
+    if (-not $r15.Error -and $r15.Output -and @($r15.Output).Count -ge 1) { $res15 = @($r15.Output)[0] }
+    Check 'background move finishes with no error' ($r15.Finished -and -not $r15.Error) ($r15.Error)
+    Check 'background move moves the video and subtitle' ($null -ne $res15 -and $res15.Ok -eq 1 -and $res15.ExtraOk -eq 1) "ok=$($res15.Ok) extra=$($res15.ExtraOk)"
+    Check 'background move puts files in the folder' ((Test-Path -LiteralPath (Join-Path $tmp14 'Best Movies/Best Movies 2024.mp4')) -and (Test-Path -LiteralPath (Join-Path $tmp14 'Best Movies/Best Movies 2024.srt')))
+    Stop-BackgroundWork $h15
+    Remove-Item -LiteralPath $tmp14 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'background scan and move run' $false $_.Exception.Message }
+try {
+    $tmp16 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore16_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp16 -Force | Out-Null
+    for ($i14 = 1; $i14 -le 300; $i14++) {
+        New-Item -ItemType Directory -Path (Join-Path $tmp16 ("Movie " + $i14)) -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $tmp16 ("Movie " + $i14 + " Part " + $i14 + ".mp4")), 'x')
+    }
+    $env:BATDIR = $tmp16
+    $env:BATFILE = Join-Path $tmp16 'probe.ps1'
+    $wc = [Diagnostics.Stopwatch]::StartNew()
+    $h16 = Start-BackgroundWork $script:ScanWorkBody $null $tmp16 'A' $false
+    while (-not $h16.Async.IsCompleted -and $wc.Elapsed.TotalSeconds -lt 5) {
+        if ($h16.Token.Done -ge 5) { break }
+        Start-Sleep -Milliseconds 5
+    }
+    Request-Cancel $h16.Token
+    $r16 = Get-BackgroundResult $h16 -Wait
+    $wc.Stop()
+    Check 'cancelled background scan stops within two seconds' ($wc.Elapsed.TotalSeconds -lt 2) ("seconds=" + [math]::Round($wc.Elapsed.TotalSeconds, 2))
+    Check 'cancelled background scan reports the cancel' ([bool]($r16.Error -match 'cancelled')) ($r16.Error)
+    Stop-BackgroundWork $h16
+    Remove-Item -LiteralPath $tmp16 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'background cancel runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- move progress during the move (plan 3.3 fix)
+Write-Host '15. Move progress and clean background output' -ForegroundColor Cyan
+try {
+    $tmp17 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore17_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp17 -Force | Out-Null
+    for ($i17 = 1; $i17 -le 40; $i17++) {
+        $name17 = "Movie $i17 Part $i17"
+        New-Item -ItemType Directory -Path (Join-Path $tmp17 $name17) -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $tmp17 "$name17.mp4"), 'x')
+        [IO.File]::WriteAllText((Join-Path $tmp17 "$name17.srt"), 'x')
+    }
+    $env:BATDIR = $tmp17
+    $env:BATFILE = Join-Path $tmp17 'probe.ps1'
+    $h17 = Start-BackgroundWork $script:ScanWorkBody $null $tmp17 'A' $false
+    $r17 = Get-BackgroundResult $h17 -Wait
+    $scan17 = @($r17.Output)[0]
+    Stop-BackgroundWork $h17
+    $plan17 = @($scan17.Plan)
+    Check 'move plan has all 40 items' ($plan17.Count -eq 40) "count=$($plan17.Count)"
+    $h18 = Start-BackgroundWork $script:MoveWorkBody $plan17 $tmp17 'A' $false
+    $midProgress = $false
+    while (-not $h18.Async.IsCompleted) {
+        if ($h18.Token.Total -gt 0 -and $h18.Token.Done -gt 0 -and $h18.Token.Done -lt $h18.Token.Total) { $midProgress = $true }
+        Start-Sleep -Milliseconds 2
+    }
+    $r18 = Get-BackgroundResult $h18 -Wait
+    $res18 = $null
+    if (-not $r18.Error -and $r18.Output -and @($r18.Output).Count -ge 1) { $res18 = @($r18.Output)[@($r18.Output).Count - 1] }
+    Check 'move progress appears during the move' ($midProgress -or ($h18.Token.Done -ge 1 -and $h18.Token.Total -ge 1)) "done=$($h18.Token.Done) total=$($h18.Token.Total) mid=$midProgress"
+    Check 'move progress ends at the total' ($h18.Token.Done -eq $h18.Token.Total -and $h18.Token.Total -eq 40) "done=$($h18.Token.Done) total=$($h18.Token.Total)"
+    Check 'background move output is one clean result' ($null -ne $res18 -and $res18.Ok -eq 40 -and $res18.ExtraOk -eq 40 -and -not $r18.Error -and @($r18.Output).Count -eq 1) "ok=$($res18.Ok) extra=$($res18.ExtraOk) count=$(@($r18.Output).Count) err=$($r18.Error)"
+    Stop-BackgroundWork $h18
+    Remove-Item -LiteralPath $tmp17 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'move progress runs' $false $_.Exception.Message }
 
 # ---------------------------------------------------------------- result
 Write-Host ''

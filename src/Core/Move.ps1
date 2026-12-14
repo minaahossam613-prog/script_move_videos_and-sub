@@ -129,7 +129,8 @@ function Close-Log {
 # Errors are returned as objects; the UI prints them (plan 1.4).
 # -DryRun (plan 3.7): count and log only. No file and no folder is touched on disk.
 # $CancelCheck (plan 3.3): scriptblock that returns $true to stop between plan items.
-function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck) {
+# $OnProgress (plan 3.3 fix): scriptblock (done, total) called as the move goes.
+function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck, $OnProgress) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
     $cancelled = $false
     $errors = New-Object System.Collections.Generic.List[object]
@@ -146,6 +147,7 @@ function Invoke-Move($movePlan, [string]$movePath, [switch]$DryRun, $CancelCheck
             break
         }
         $item = $planList[$idx]
+        if ($OnProgress) { & $OnProgress ($idx + 1) $planList.Count }
         if ($DryRun) {
             $dryExtra = @($item.Extra).Count
             Write-Log ("DRY     " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
