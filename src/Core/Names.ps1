@@ -36,6 +36,8 @@ function Get-FolderName([string]$fileName) {
         $name = $name.TrimEnd(' ', '.', ',', ';', '-', '_')
     }
     if (-not $name) { $name = 'New folder' }
+    # Windows reserves these names as devices; a folder can not use them (plan 1.3)
+    if ($name -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') { $name += '_' }
     $name
 }
 

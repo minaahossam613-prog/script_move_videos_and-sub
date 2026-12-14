@@ -35,7 +35,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             }
         }
         if ($best -and $bestScore -ge $c.Threshold) {
-            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = $false }
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = $false }
         }
         elseif ($c.CreateFolder) {
             # No folder matches: the video gets its own folder, made at move time
@@ -49,7 +50,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
                 else { $target = [pscustomobject]@{ Name = $name; FullName = (Join-Path $p $name); IsNew = $true } }
                 $newFolders[$key] = $target
             }
-            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = [bool]$target.IsNew }
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = [bool]$target.IsNew }
         }
         else {
             $noMatch += $v.Name
@@ -57,6 +59,9 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     }
 
     # ---- Subtitles left behind in the main folder without their video (e.g. the video was moved in an earlier run) ----
+    # A companion file belongs to at most one video: a tie goes to nobody (plan 1.1).
+    Resolve-CompanionOverlaps $plan
+
     $moving = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
 
@@ -85,7 +90,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             if (-not $dest) { continue }
             # The video is still in the main folder: leave the subtitle beside it.
             if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
-            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); IsSub = $true; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); IsSub = $true; IsNew = $false }
             [void]$moving.Add($o.FullName)
         }
     }

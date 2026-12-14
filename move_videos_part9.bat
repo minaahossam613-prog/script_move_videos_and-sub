@@ -78,6 +78,8 @@ function Get-FolderName([string]$fileName) {
         $name = $name.TrimEnd(' ', '.', ',', ';', '-', '_')
     }
     if (-not $name) { $name = 'New folder' }
+    # Windows reserves these names as devices; a folder can not use them (plan 1.3)
+    if ($name -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') { $name += '_' }
     $name
 }
 
@@ -119,23 +121,65 @@ function Test-Lang([string]$name, [string]$langMode) {
 # A file belongs to the video when its name equals the video name (with up to two language tags),
 # or when its words reach the minimum score of the video name. The second rule catches names
 # that carry extra tags, for example: "[Arabic] Best Movies 2024 [site.com].srt".
-function Get-Companions($video, $othersInfo) {
+# Returns scored matches: @{ File; Score } where Score is the companion-vs-video name score
+# (1 for an exact name), so the caller can give each file to its single best video.
+function Get-CompanionMatches($video, $othersInfo) {
     $c = $script:Config
     $key = Get-Key $video.BaseName
     if (-not $key) { return @() }
     $vt = @(Get-Tokens $video.BaseName)
-    @($othersInfo | Where-Object {
+    @($othersInfo | ForEach-Object {
         $ext = $_.File.Extension.ToLower()
-        if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return $false }
-        if ($_.Keys -contains $key) { return $true }
-        if ($c.MatchCompanions) {
+        if (-not ($c.MoveAllSameName -or ($c.SubExts -contains $ext) -or ($c.ImgExts -contains $ext))) { return }
+        $score = 0.0
+        if ($_.Keys -contains $key) { $score = 1.0 }
+        elseif ($c.MatchCompanions) {
             foreach ($k in $_.Keys) {
                 if (-not $k) { continue }
-                if ((Get-MatchScore $vt @(Get-Tokens $k)) -ge $c.Threshold) { return $true }
+                $s = Get-MatchScore $vt @(Get-Tokens $k)
+                if ($s -gt $score) { $score = $s }
+            }
+            if ($score -lt $c.Threshold) { return }
+        }
+        else { return }
+        [pscustomobject]@{ File = $_.File; Score = $score }
+    })
+}
+
+# Files that belong to a video (the scored matches above, files only).
+function Get-Companions($video, $othersInfo) {
+    @(Get-CompanionMatches $video $othersInfo | ForEach-Object { $_.File })
+}
+
+# Gives each companion file to at most one video (plan 1.1): the highest name score wins;
+# on a tie the file goes to nobody. $plan items carry .Extra and .ExtraScores (parallel arrays).
+function Resolve-CompanionOverlaps($plan) {
+    $best = @{}   # file path -> @{ Plan = item; Score = s; Tie = bool }
+    foreach ($item in $plan) {
+        if (-not $item.Extra -or $item.Extra.Count -eq 0) { continue }
+        for ($i = 0; $i -lt $item.Extra.Count; $i++) {
+            $path = $item.Extra[$i].FullName
+            $score = $item.ExtraScores[$i]
+            if (-not $best.ContainsKey($path)) {
+                $best[$path] = @{ Item = $item; Score = $score; Tie = $false }
+            } elseif ($score -gt $best[$path].Score) {
+                $best[$path].Item = $item; $best[$path].Score = $score; $best[$path].Tie = $false
+            } elseif ($score -eq $best[$path].Score) {
+                $best[$path].Tie = $true
             }
         }
-        $false
-    } | ForEach-Object { $_.File })
+    }
+    foreach ($item in $plan) {
+        if (-not $item.Extra -or $item.Extra.Count -eq 0) { continue }
+        $keepFiles = @(); $keepScores = @()
+        for ($i = 0; $i -lt $item.Extra.Count; $i++) {
+            $rec = $best[$item.Extra[$i].FullName]
+            if (-not $rec.Tie -and [object]::ReferenceEquals($rec.Item, $item)) {
+                $keepFiles += $item.Extra[$i]; $keepScores += $item.ExtraScores[$i]
+            }
+        }
+        $item.Extra = $keepFiles; $item.ExtraScores = $keepScores
+    }
 }
 
 # ================= Step A: scan a folder and build the plan =================
@@ -175,7 +219,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             }
         }
         if ($best -and $bestScore -ge $c.Threshold) {
-            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = $false }
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $best; Score = [math]::Round($bestScore * 100); Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = $false }
         }
         elseif ($c.CreateFolder) {
             # No folder matches: the video gets its own folder, made at move time
@@ -189,7 +234,8 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
                 else { $target = [pscustomobject]@{ Name = $name; FullName = (Join-Path $p $name); IsNew = $true } }
                 $newFolders[$key] = $target
             }
-            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @(Get-Companions $v $othersInfo); IsSub = $false; IsNew = [bool]$target.IsNew }
+            $cm = @(Get-CompanionMatches $v $othersInfo)
+            $plan += [pscustomobject]@{ Video = $v; Folder = $target; Score = 0; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }); IsSub = $false; IsNew = [bool]$target.IsNew }
         }
         else {
             $noMatch += $v.Name
@@ -197,6 +243,9 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
     }
 
     # ---- Subtitles left behind in the main folder without their video (e.g. the video was moved in an earlier run) ----
+    # A companion file belongs to at most one video: a tie goes to nobody (plan 1.1).
+    Resolve-CompanionOverlaps $plan
+
     $moving = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($item in $plan) { foreach ($e in $item.Extra) { [void]$moving.Add($e.FullName) } }
 
@@ -225,7 +274,7 @@ function Get-ScanResult([string]$scanPath, [string]$langMode) {
             if (-not $dest) { continue }
             # The video is still in the main folder: leave the subtitle beside it.
             if ($dest.FullName.TrimEnd('\') -eq $p.TrimEnd('\')) { continue }
-            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); IsSub = $true; IsNew = $false }
+            $plan += [pscustomobject]@{ Video = $o; Folder = $dest; Score = 100; Extra = @(); ExtraScores = @(); IsSub = $true; IsNew = $false }
             [void]$moving.Add($o.FullName)
         }
     }
@@ -269,7 +318,10 @@ public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFil
 public static extern uint GetFileAttributesW(string lpFileName);
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
-'@
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool DeleteFileW(string lpFileName);
+'@ 
 }
 
 # Makes the folder with the Windows API too, so the .NET path checks can not reject the name.
@@ -283,7 +335,7 @@ function New-FolderLong($folder) {
     throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
 }
 
-function Move-Long($file, $folder) {
+function Move-Long($file, $folder, [long]$srcSize = -1) {
     $dst  = $folder.FullName.TrimEnd('\') + '\' + $file.Name
     $lsrc = Get-LongPath $file.FullName
     $ldst = Get-LongPath $dst
@@ -295,73 +347,129 @@ function Move-Long($file, $folder) {
         $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
     }
-}
-
-# ---- undo log: one line per moved or failed file ----
-# The log goes inside the folder that the run made. When the run makes no new folder, the log
-# goes in the scanned folder beside the videos. The lines are kept in memory and saved at the end.
-$script:logPath  = $null
-$script:logLines = $null
-function Start-Log {
-    $script:logPath  = $null
-    $script:logLines = New-Object System.Collections.ArrayList
-    [void]$script:logLines.Add('Move log - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-}
-function Write-Log([string]$line) {
-    if (-not $script:logLines) { return }
-    [void]$script:logLines.Add($line)
-}
-# $preferFolder = the new folder of this run (can be $null), $fallbackFolder = the scanned folder.
-function Save-Log([string]$preferFolder, [string]$fallbackFolder) {
-    if (-not $script:logLines -or $script:logLines.Count -eq 0) { return }
-    $name  = 'move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt'
-    $tries = @()
-    if ($preferFolder)   { $tries += (Join-Path $preferFolder $name) }
-    if ($fallbackFolder) { $tries += (Join-Path $fallbackFolder $name) }
-    $utf8 = New-Object Text.UTF8Encoding($false)
-    foreach ($path in $tries) {
-        # the plain path first (works inside the .exe), then the long-path form
-        foreach ($p in @($path, (Get-LongPath $path))) {
-            try {
-                [IO.File]::WriteAllLines($p, [string[]]$script:logLines, $utf8)
-                $script:logPath = $path
-                return
-            } catch {}
+    # plan 1.6: the file must really be at the destination
+    if ([Win32.Native]::GetFileAttributesW($ldst) -eq [uint32]::MaxValue) {
+        throw "Move reported success but the file is not at the destination: '$dst'"
+    }
+    # plan 1.5: a cross-drive move copies, then deletes. A cut copy is a bad file:
+    # never keep it as if it were good. Size must match the source size read before the move.
+    if ($srcSize -ge 0) {
+        $dstSize = -1
+        try { $dstSize = (New-Object IO.FileInfo $dst).Length } catch { $dstSize = -1 }
+        if ($dstSize -ne $srcSize) {
+            try { [void][Win32.Native]::DeleteFileW($ldst) } catch {}
+            throw "Incomplete copy (size $dstSize <> $srcSize): '$dst'"
         }
     }
 }
 
-# Moves every item of the plan. Returns the counts and the log path.
+# ---- undo log: one line per moved or failed file ----
+# The log goes inside the folder that the run made. When the run makes no new folder, the log
+# goes in the scanned folder beside the videos. Each line is written at once (plan 1.2),
+# so a crash mid-run still leaves a usable log for the files already done.
+# The file is created lazily: at the first new folder, else at the first line, else at the end.
+$script:logPath  = $null
+$script:logWriter = $null
+$script:logFallbackFolder = $null
+$script:logStarted = $false
+
+# Opens the log file. Tries the preferred folder (first new folder) then the fallback
+# (scanned folder); the plain path first, then the long-path form (works inside the .exe).
+function Open-Log([string]$folder) {
+    $name = 'move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + $PID + '.txt'
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($path in @((Join-Path $folder $name), (Get-LongPath (Join-Path $folder $name)))) {
+        try {
+            $fs = [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $script:logWriter = [IO.StreamWriter]::new($fs, $utf8)
+            $script:logPath = Join-Path $folder $name
+            $script:logWriter.WriteLine('Move log - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+            $script:logWriter.Flush()
+            return $true
+        } catch {}
+    }
+    return $false
+}
+
+function Start-Log([string]$fallbackFolder) {
+    $script:logPath  = $null
+    $script:logWriter = $null
+    $script:logStarted = $true
+    $script:logFallbackFolder = $fallbackFolder
+}
+
+function Write-Log([string]$line) {
+    if (-not $script:logStarted) { return }
+    if (-not $script:logWriter) {
+        if (-not (Open-Log $script:logFallbackFolder)) { return }
+    }
+    try {
+        $script:logWriter.WriteLine($line)
+        $script:logWriter.Flush()
+    } catch {}
+}
+
+# The log prefers the new folder of this run. When the first write already chose the
+# fallback folder, this is a no-op (the log is one file, lines are never split).
+function Move-LogToFolder([string]$folder) {
+    if ($script:logWriter) { return }
+    [void](Open-Log $folder)
+}
+
+function Close-Log {
+    if ($script:logWriter) {
+        try { $script:logWriter.Flush() } catch {}
+        try { $script:logWriter.Dispose() } catch {}
+    }
+    $script:logWriter = $null
+}
+
+# Opens the log when a new folder is made, so the log lands inside it (plan 1.2).
+# Called by Invoke-Move right after New-FolderLong succeeds for the first new folder.
+
+# Moves every item of the plan. Returns the counts, the structured errors, and the log path.
+# Errors are returned as objects; the UI prints them (plan 1.4).
 function Invoke-Move($movePlan, [string]$movePath) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
-    $errors = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.Generic.List[object]
     $madeFolders = New-Object 'System.Collections.Generic.HashSet[string]'
     $newHome = $null   # the first new folder: the log goes inside it
     $script:logPath = $null
-    if (@($movePlan).Count -gt 0) { Start-Log }
-    foreach ($item in $movePlan) {
+    if (@($movePlan).Count -gt 0) { Start-Log $movePath }
+    else { $script:logStarted = $false }
+    $planList = @($movePlan)
+    foreach ($idx in 0..($planList.Count - 1)) {
+        $item = $planList[$idx]
         try {
             # a folder that the scan proposed does not exist yet
             if ($item.Folder.IsNew -and $madeFolders.Add($item.Folder.FullName)) {
-                if (New-FolderLong $item.Folder) { Write-Log ("MADE   " + $item.Folder.FullName) }
-                if (-not $newHome) { $newHome = $item.Folder.FullName }
+                if (New-FolderLong $item.Folder) {
+                    if (-not $newHome) {
+                        $newHome = $item.Folder.FullName
+                        # open the log inside the new folder before the first line
+                        Move-LogToFolder $newHome
+                    }
+                    Write-Log ("MADE   " + $item.Folder.FullName)
+                }
             }
-            Move-Long $item.Video $item.Folder
+            $srcSize = -1
+            try { $srcSize = $item.Video.Length } catch { $srcSize = -1 }
+            Move-Long $item.Video $item.Folder $srcSize
             Write-Log ("MOVED  " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
             if ($item.IsSub) { $extraOk++ } else { $ok++ }
         } catch {
             if ($item.IsSub) { $extraFail++ } else { $fail++ }
             $msg = $_.Exception.Message
             if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-            Write-Host "Failed: $($item.Video.Name) - $msg" -ForegroundColor Red
-            [void]$errors.Add("$($item.Video.Name): $msg")
+            $errors.Add([pscustomobject]@{ File = $item.Video.Name; Message = $msg; IsExtra = $false; ExtraCount = @($item.Extra).Count })
             Write-Log ("FAILED " + $item.Video.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
-            if ($item.Extra.Count -gt 0) { Write-Host "  Its $($item.Extra.Count) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
             continue   # video not moved, so keep its subtitles beside it
         }
         foreach ($e in $item.Extra) {
             try {
-                Move-Long $e $item.Folder
+                $srcSize = -1
+                try { $srcSize = $e.Length } catch { $srcSize = -1 }
+                Move-Long $e $item.Folder $srcSize
                 Write-Log ("MOVED  " + $e.FullName + "  ->  " + $item.Folder.FullName)
                 $extraOk++
             }
@@ -369,14 +477,14 @@ function Invoke-Move($movePlan, [string]$movePath) {
                 $extraFail++
                 $msg = $_.Exception.Message
                 if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-                Write-Host "Failed (extra file): $($e.Name) - $msg" -ForegroundColor Red
-                [void]$errors.Add("$($e.Name): $msg")
+                $errors.Add([pscustomobject]@{ File = $e.Name; Message = $msg; IsExtra = $true; ExtraCount = 0 })
                 Write-Log ("FAILED " + $e.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
             }
         }
     }
-    Save-Log $newHome $movePath
-    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = @($errors); LogPath = $script:logPath }
+    Close-Log
+    # If the log never opened (no writes), $script:logPath stays $null on purpose.
+    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath }
 }
 
 # ================= Texts: the long messages of the window in one place =================
@@ -854,7 +962,10 @@ function Show-Gui {
                 $u.BtnLog.Enabled = $true
             }
             if ($res.Errors.Count -gt 0) {
-                $msg += "`r`n`r`nProblems:`r`n" + (($res.Errors | Select-Object -First 8) -join "`r`n")
+                $lines = @($res.Errors | Select-Object -First 8 | ForEach-Object {
+                    if ($_.IsExtra) { "$($_.File): $($_.Message)" } else { "$($_.File): $($_.Message)" }
+                })
+                $msg += "`r`n`r`nProblems:`r`n" + ($lines -join "`r`n")
             }
             [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
             & $script:ui.Scan
@@ -1222,6 +1333,13 @@ else {
 if ($toMove.Count -gt 0) {
     Write-Host ""
     $res = Invoke-Move $toMove $Path
+    foreach ($err in $res.Errors) {
+        if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
+        else {
+            Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
+            if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+        }
+    }
     Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
     if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
 }

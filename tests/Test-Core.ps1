@@ -52,6 +52,8 @@ Check 'stems stop at a tag with a space' (@(Get-Stems 'My Video.en.srt') -join '
 Check 'stems keep one stem without dots' (@(Get-Stems 'Video.srt').Count -eq 1)
 Check 'folder name drops brackets and tags' ((Get-FolderName '[Arabic] Best.Movies_2024 [DownSub.com].mp4') -eq 'Best Movies 2024')
 Check 'folder name drops round brackets' ((Get-FolderName 'Movie (1080p).mkv') -eq 'Movie')
+Check 'reserved folder name gets a suffix' ((Get-FolderName 'CON.mp4') -eq 'CON_')
+Check 'reserved folder name with a suffix stays' ((Get-FolderName 'CON and friends.mp4') -eq 'CON and friends')
 Check 'folder name keeps the words in order' ((Get-FolderName 'Best Movies 2024.mp4') -eq 'Best Movies 2024')
 Check 'folder name drops characters a folder can not hold' ((Get-FolderName 'A? C* D.mp4') -eq 'A C D')
 Check 'empty folder name falls back' ((Get-FolderName '[x].mp4') -eq 'New folder')
@@ -96,11 +98,58 @@ Check 'exact-name mode keeps the exact subtitle' ($found -contains 'Best Movies 
 Check 'exact-name mode drops the tagged subtitle' (-not ($found -contains '[Arabic] Best Movies 2024 [site.com].srt')) ($found -join ', ')
 $script:Config.MatchCompanions = $true
 
+# ---------------------------------------------------------------- one companion, one video (plan 1.1)
+Write-Host '5. Companion ownership' -ForegroundColor Cyan
+$overlapOthers = @(
+    [pscustomobject]@{ File = (New-Object IO.FileInfo 'Best Movies 2024.srt'); Keys = @(Get-Stems 'Best Movies 2024.srt' | ForEach-Object { Get-Key $_ }) }
+)
+function New-PlanItem($videoName, $othersInfo) {
+    $video = New-Object IO.FileInfo $videoName
+    $cm = @(Get-CompanionMatches $video $othersInfo)
+    [pscustomobject]@{ Video = $video; Extra = @($cm | ForEach-Object { $_.File }); ExtraScores = @($cm | ForEach-Object { $_.Score }) }
+}
+$plan11 = @(New-PlanItem 'Best Movies.mp4' $overlapOthers; New-PlanItem 'Best Movies 2024.mp4' $overlapOthers)
+Resolve-CompanionOverlaps $plan11
+Check 'the subtitle stays with its exact-name video' ($plan11[1].Extra.Count -eq 1) "v1=$($plan11[0].Extra.Count) v2=$($plan11[1].Extra.Count)"
+Check 'the subtitle leaves the weaker video' ($plan11[0].Extra.Count -eq 0)
+$tiePlan = @(New-PlanItem 'Best Movies.mp4' $overlapOthers; (New-PlanItem 'Best Movies.mp4' $overlapOthers))
+Resolve-CompanionOverlaps $tiePlan
+Check 'a tied subtitle goes to nobody' (($tiePlan[0].Extra.Count -eq 0) -and ($tiePlan[1].Extra.Count -eq 0))
+
 # ---------------------------------------------------------------- long path
-Write-Host '5. Long paths' -ForegroundColor Cyan
+Write-Host '6. Long paths' -ForegroundColor Cyan
 Check 'a local path gets the \\?\ prefix' ((Get-LongPath 'C:\Videos\a.mp4') -eq '\\?\C:\Videos\a.mp4')
 Check 'a UNC path gets the \\?\UNC prefix' ((Get-LongPath '\\server\share\a.mp4') -eq '\\?\UNC\server\share\a.mp4')
 Check 'a prefixed path stays the same' ((Get-LongPath '\\?\C:\a.mp4') -eq '\\?\C:\a.mp4')
+
+# ---------------------------------------------------------------- immediate log and size check (plan 1.2, 1.5, 1.6)
+Write-Host '7. Immediate log and size check' -ForegroundColor Cyan
+$tmp7 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore_' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp7 -Force | Out-Null
+$dest7 = Join-Path $tmp7 'Dest'
+New-Item -ItemType Directory -Path $dest7 -Force | Out-Null
+Start-Log $tmp7
+Write-Log 'probe line'
+$logFiles7 = @(Get-ChildItem -LiteralPath $tmp7 -Filter 'move_log_*.txt' -File)
+$opened7 = ($logFiles7.Count -eq 1)
+Close-Log
+$logText7 = ''
+if ($opened7) { $logText7 = [IO.File]::ReadAllText($logFiles7[0].FullName) }
+Check 'log line is on disk after the first write' ($opened7 -and ($logText7 -match 'probe line')) $logText7
+Close-Log
+$src7 = Join-Path $tmp7 'hello.txt'
+[IO.File]::WriteAllText($src7, 'hello')
+$file7 = New-Object IO.FileInfo $src7
+$folder7 = [pscustomobject]@{ FullName = $dest7; Name = 'Dest'; IsNew = $false }
+$threw7 = $false
+try { Move-Long $file7 $folder7 999 } catch { $threw7 = $true }
+Check 'wrong size is rejected and the bad copy is removed' ($threw7 -and -not (Test-Path -LiteralPath (Join-Path $dest7 'hello.txt')))
+$src7b = Join-Path $tmp7 'world.txt'
+[IO.File]::WriteAllText($src7b, 'world!')
+$file7b = New-Object IO.FileInfo $src7b
+Move-Long $file7b $folder7 $file7b.Length
+Check 'correct size moves and is at the destination' (Test-Path -LiteralPath (Join-Path $dest7 'world.txt'))
+Remove-Item -LiteralPath $tmp7 -Recurse -Force -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- result
 Write-Host ''

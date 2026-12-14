@@ -16,7 +16,10 @@ public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFil
 public static extern uint GetFileAttributesW(string lpFileName);
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
-'@
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+[return: MarshalAs(UnmanagedType.Bool)]
+public static extern bool DeleteFileW(string lpFileName);
+'@ 
 }
 
 # Makes the folder with the Windows API too, so the .NET path checks can not reject the name.
@@ -30,7 +33,7 @@ function New-FolderLong($folder) {
     throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
 }
 
-function Move-Long($file, $folder) {
+function Move-Long($file, $folder, [long]$srcSize = -1) {
     $dst  = $folder.FullName.TrimEnd('\') + '\' + $file.Name
     $lsrc = Get-LongPath $file.FullName
     $ldst = Get-LongPath $dst
@@ -42,73 +45,129 @@ function Move-Long($file, $folder) {
         $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         throw ((New-Object ComponentModel.Win32Exception $code).Message + " (code $code)")
     }
-}
-
-# ---- undo log: one line per moved or failed file ----
-# The log goes inside the folder that the run made. When the run makes no new folder, the log
-# goes in the scanned folder beside the videos. The lines are kept in memory and saved at the end.
-$script:logPath  = $null
-$script:logLines = $null
-function Start-Log {
-    $script:logPath  = $null
-    $script:logLines = New-Object System.Collections.ArrayList
-    [void]$script:logLines.Add('Move log - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
-}
-function Write-Log([string]$line) {
-    if (-not $script:logLines) { return }
-    [void]$script:logLines.Add($line)
-}
-# $preferFolder = the new folder of this run (can be $null), $fallbackFolder = the scanned folder.
-function Save-Log([string]$preferFolder, [string]$fallbackFolder) {
-    if (-not $script:logLines -or $script:logLines.Count -eq 0) { return }
-    $name  = 'move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt'
-    $tries = @()
-    if ($preferFolder)   { $tries += (Join-Path $preferFolder $name) }
-    if ($fallbackFolder) { $tries += (Join-Path $fallbackFolder $name) }
-    $utf8 = New-Object Text.UTF8Encoding($false)
-    foreach ($path in $tries) {
-        # the plain path first (works inside the .exe), then the long-path form
-        foreach ($p in @($path, (Get-LongPath $path))) {
-            try {
-                [IO.File]::WriteAllLines($p, [string[]]$script:logLines, $utf8)
-                $script:logPath = $path
-                return
-            } catch {}
+    # plan 1.6: the file must really be at the destination
+    if ([Win32.Native]::GetFileAttributesW($ldst) -eq [uint32]::MaxValue) {
+        throw "Move reported success but the file is not at the destination: '$dst'"
+    }
+    # plan 1.5: a cross-drive move copies, then deletes. A cut copy is a bad file:
+    # never keep it as if it were good. Size must match the source size read before the move.
+    if ($srcSize -ge 0) {
+        $dstSize = -1
+        try { $dstSize = (New-Object IO.FileInfo $dst).Length } catch { $dstSize = -1 }
+        if ($dstSize -ne $srcSize) {
+            try { [void][Win32.Native]::DeleteFileW($ldst) } catch {}
+            throw "Incomplete copy (size $dstSize <> $srcSize): '$dst'"
         }
     }
 }
 
-# Moves every item of the plan. Returns the counts and the log path.
+# ---- undo log: one line per moved or failed file ----
+# The log goes inside the folder that the run made. When the run makes no new folder, the log
+# goes in the scanned folder beside the videos. Each line is written at once (plan 1.2),
+# so a crash mid-run still leaves a usable log for the files already done.
+# The file is created lazily: at the first new folder, else at the first line, else at the end.
+$script:logPath  = $null
+$script:logWriter = $null
+$script:logFallbackFolder = $null
+$script:logStarted = $false
+
+# Opens the log file. Tries the preferred folder (first new folder) then the fallback
+# (scanned folder); the plain path first, then the long-path form (works inside the .exe).
+function Open-Log([string]$folder) {
+    $name = 'move_log_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + $PID + '.txt'
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($path in @((Join-Path $folder $name), (Get-LongPath (Join-Path $folder $name)))) {
+        try {
+            $fs = [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $script:logWriter = [IO.StreamWriter]::new($fs, $utf8)
+            $script:logPath = Join-Path $folder $name
+            $script:logWriter.WriteLine('Move log - ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+            $script:logWriter.Flush()
+            return $true
+        } catch {}
+    }
+    return $false
+}
+
+function Start-Log([string]$fallbackFolder) {
+    $script:logPath  = $null
+    $script:logWriter = $null
+    $script:logStarted = $true
+    $script:logFallbackFolder = $fallbackFolder
+}
+
+function Write-Log([string]$line) {
+    if (-not $script:logStarted) { return }
+    if (-not $script:logWriter) {
+        if (-not (Open-Log $script:logFallbackFolder)) { return }
+    }
+    try {
+        $script:logWriter.WriteLine($line)
+        $script:logWriter.Flush()
+    } catch {}
+}
+
+# The log prefers the new folder of this run. When the first write already chose the
+# fallback folder, this is a no-op (the log is one file, lines are never split).
+function Move-LogToFolder([string]$folder) {
+    if ($script:logWriter) { return }
+    [void](Open-Log $folder)
+}
+
+function Close-Log {
+    if ($script:logWriter) {
+        try { $script:logWriter.Flush() } catch {}
+        try { $script:logWriter.Dispose() } catch {}
+    }
+    $script:logWriter = $null
+}
+
+# Opens the log when a new folder is made, so the log lands inside it (plan 1.2).
+# Called by Invoke-Move right after New-FolderLong succeeds for the first new folder.
+
+# Moves every item of the plan. Returns the counts, the structured errors, and the log path.
+# Errors are returned as objects; the UI prints them (plan 1.4).
 function Invoke-Move($movePlan, [string]$movePath) {
     $ok = 0; $fail = 0; $extraOk = 0; $extraFail = 0
-    $errors = New-Object System.Collections.ArrayList
+    $errors = New-Object System.Collections.Generic.List[object]
     $madeFolders = New-Object 'System.Collections.Generic.HashSet[string]'
     $newHome = $null   # the first new folder: the log goes inside it
     $script:logPath = $null
-    if (@($movePlan).Count -gt 0) { Start-Log }
-    foreach ($item in $movePlan) {
+    if (@($movePlan).Count -gt 0) { Start-Log $movePath }
+    else { $script:logStarted = $false }
+    $planList = @($movePlan)
+    foreach ($idx in 0..($planList.Count - 1)) {
+        $item = $planList[$idx]
         try {
             # a folder that the scan proposed does not exist yet
             if ($item.Folder.IsNew -and $madeFolders.Add($item.Folder.FullName)) {
-                if (New-FolderLong $item.Folder) { Write-Log ("MADE   " + $item.Folder.FullName) }
-                if (-not $newHome) { $newHome = $item.Folder.FullName }
+                if (New-FolderLong $item.Folder) {
+                    if (-not $newHome) {
+                        $newHome = $item.Folder.FullName
+                        # open the log inside the new folder before the first line
+                        Move-LogToFolder $newHome
+                    }
+                    Write-Log ("MADE   " + $item.Folder.FullName)
+                }
             }
-            Move-Long $item.Video $item.Folder
+            $srcSize = -1
+            try { $srcSize = $item.Video.Length } catch { $srcSize = -1 }
+            Move-Long $item.Video $item.Folder $srcSize
             Write-Log ("MOVED  " + $item.Video.FullName + "  ->  " + $item.Folder.FullName)
             if ($item.IsSub) { $extraOk++ } else { $ok++ }
         } catch {
             if ($item.IsSub) { $extraFail++ } else { $fail++ }
             $msg = $_.Exception.Message
             if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-            Write-Host "Failed: $($item.Video.Name) - $msg" -ForegroundColor Red
-            [void]$errors.Add("$($item.Video.Name): $msg")
+            $errors.Add([pscustomobject]@{ File = $item.Video.Name; Message = $msg; IsExtra = $false; ExtraCount = @($item.Extra).Count })
             Write-Log ("FAILED " + $item.Video.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
-            if ($item.Extra.Count -gt 0) { Write-Host "  Its $($item.Extra.Count) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
             continue   # video not moved, so keep its subtitles beside it
         }
         foreach ($e in $item.Extra) {
             try {
-                Move-Long $e $item.Folder
+                $srcSize = -1
+                try { $srcSize = $e.Length } catch { $srcSize = -1 }
+                Move-Long $e $item.Folder $srcSize
                 Write-Log ("MOVED  " + $e.FullName + "  ->  " + $item.Folder.FullName)
                 $extraOk++
             }
@@ -116,13 +175,12 @@ function Invoke-Move($movePlan, [string]$movePath) {
                 $extraFail++
                 $msg = $_.Exception.Message
                 if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
-                Write-Host "Failed (extra file): $($e.Name) - $msg" -ForegroundColor Red
-                [void]$errors.Add("$($e.Name): $msg")
+                $errors.Add([pscustomobject]@{ File = $e.Name; Message = $msg; IsExtra = $true; ExtraCount = 0 })
                 Write-Log ("FAILED " + $e.FullName + "  ->  " + $item.Folder.FullName + "  :  " + $msg)
             }
         }
     }
-    Save-Log $newHome $movePath
-    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = @($errors); LogPath = $script:logPath }
+    Close-Log
+    # If the log never opened (no writes), $script:logPath stays $null on purpose.
+    [pscustomobject]@{ Ok = $ok; Fail = $fail; ExtraOk = $extraOk; ExtraFail = $extraFail; Errors = $errors; LogPath = $script:logPath }
 }
-

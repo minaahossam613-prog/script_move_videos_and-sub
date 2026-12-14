@@ -279,7 +279,10 @@ function Show-Gui {
                 $u.BtnLog.Enabled = $true
             }
             if ($res.Errors.Count -gt 0) {
-                $msg += "`r`n`r`nProblems:`r`n" + (($res.Errors | Select-Object -First 8) -join "`r`n")
+                $lines = @($res.Errors | Select-Object -First 8 | ForEach-Object {
+                    if ($_.IsExtra) { "$($_.File): $($_.Message)" } else { "$($_.File): $($_.Message)" }
+                })
+                $msg += "`r`n`r`nProblems:`r`n" + ($lines -join "`r`n")
             }
             [Windows.Forms.MessageBox]::Show($msg, 'Move Videos', 'OK', 'Information') | Out-Null
             & $script:ui.Scan

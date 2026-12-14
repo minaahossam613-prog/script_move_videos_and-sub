@@ -127,6 +127,13 @@ else {
 if ($toMove.Count -gt 0) {
     Write-Host ""
     $res = Invoke-Move $toMove $Path
+    foreach ($err in $res.Errors) {
+        if ($err.IsExtra) { Write-Host "Failed (extra file): $($err.File) - $($err.Message)" -ForegroundColor Red }
+        else {
+            Write-Host "Failed: $($err.File) - $($err.Message)" -ForegroundColor Red
+            if ($err.ExtraCount -gt 0) { Write-Host "  Its $($err.ExtraCount) subtitle/extra file(s) stayed beside it." -ForegroundColor DarkGray }
+        }
+    }
     Write-Host "`nDone. Videos moved: $($res.Ok)  Failed: $($res.Fail)   |   Subtitle/extra files moved: $($res.ExtraOk)  Failed: $($res.ExtraFail)" -ForegroundColor Green
     if ($res.LogPath) { Write-Host "Log file (use it to undo): $($res.LogPath)" -ForegroundColor DarkGray }
 }
