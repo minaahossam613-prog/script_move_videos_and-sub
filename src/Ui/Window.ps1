@@ -6,6 +6,7 @@ function Show-Gui {
 
     Load-Settings
     $script:cancelRequested = $false
+    $script:closingAfterStop = $false
     $script:bgHandle = $null   # plan 3.3: the background scan/move handle (null when idle)
     $script:workTimer = $null
 

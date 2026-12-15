@@ -58,7 +58,8 @@ function Wait-Key {
 
 # Reads a typed line (finish with Enter) while the banner keeps animating
 function Read-LineAnim {
-    if (-not $hasConsole) { return (Read-Host) }
+    # Read-Host gives $null when the input ends. Return an empty text instead.
+    if (-not $hasConsole) { return [string](Read-Host) }
     $buf = ''
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $last = -1

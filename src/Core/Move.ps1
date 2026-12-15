@@ -89,6 +89,7 @@ function Open-Log($log, [string]$folder) {
         $name = $base + '.txt'
         if ($n -gt 1) { $name = $base + '_' + $n + '.txt' }
         foreach ($path in @((Join-Path $folder $name), (Get-LongPath (Join-Path $folder $name)))) {
+            $fs = $null
             try {
                 $fs = [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
                 $log.Writer = [IO.StreamWriter]::new($fs, $utf8)
@@ -97,7 +98,15 @@ function Open-Log($log, [string]$folder) {
                 $log.Writer.Flush()
                 $log.Lines++
                 return $true
-            } catch {}
+            } catch {
+                # A StreamWriter that fails leaves the file handle open. Close it here.
+                if ($log.Writer) {
+                    try { $log.Writer.Dispose() } catch {}
+                    $log.Writer = $null
+                } elseif ($fs) {
+                    try { $fs.Dispose() } catch {}
+                }
+            }
         }
         if (Test-Path -LiteralPath (Join-Path $folder $name)) { continue }
         break
