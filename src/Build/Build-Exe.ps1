@@ -2,9 +2,17 @@
 # Run:  powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Build\Build-Exe.ps1
 param(
     [string]$Root = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
-    [string]$Version = '1.2.0.0'
+    [string]$Version = ''
 )
 $ErrorActionPreference = 'Stop'
+
+# The version is kept in build.ps1 only. No default here, so a direct run says what is missing.
+if (-not $Version) {
+    throw 'Missing -Version. Run build.ps1, or pass a version: -Version 1.2.0.0'
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "Bad -Version '$Version'. Use four numbers, like 1.2.0.0"
+}
 
 Import-Module ps2exe -ErrorAction Stop
 

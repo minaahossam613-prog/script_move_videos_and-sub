@@ -476,6 +476,26 @@ try {
     Remove-Item -LiteralPath $tmp21 -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'error shape test runs' $false $_.Exception.Message }
 
+# ---------------------------------------------------------------- one version number (plan 5.1)
+Write-Host '20. The exe version lives in build.ps1 only' -ForegroundColor Cyan
+$proj20 = Split-Path -Parent $PSScriptRoot
+$build20 = [IO.File]::ReadAllText((Join-Path $proj20 'build.ps1'))
+$exe20 = [IO.File]::ReadAllText((Join-Path $proj20 'src/Build/Build-Exe.ps1'))
+Check 'build.ps1 holds the default version' ($build20 -match '\$Version\s*=\s*''1\.2\.0\.0''')
+Check 'Build-Exe.ps1 keeps no default version' (-not ($exe20 -match '\$Version\s*=\s*''[^'']'))
+$out20 = ''
+$err20 = ''
+try {
+    $tmp20b = Join-Path ([IO.Path]::GetTempPath()) ('mvcore20b_' + [guid]::NewGuid().ToString('N') + '.txt')
+    $err20 = $tmp20b + '.err'
+    $p20 = Start-Process -FilePath 'powershell.exe' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $tmp20b -RedirectStandardError $err20 -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $proj20 'src/Build/Build-Exe.ps1')
+    if (Test-Path -LiteralPath $tmp20b) { $out20 = [IO.File]::ReadAllText($tmp20b) }
+    if (Test-Path -LiteralPath $err20) { $out20 += [IO.File]::ReadAllText($err20) }
+    Check 'a direct build with no version fails' ($p20.ExitCode -ne 0) "exit=$($p20.ExitCode)"
+    Check 'the failure names the missing version' ($out20 -match 'Missing -Version') $out20
+    Remove-Item -LiteralPath $tmp20b, $err20 -Force -ErrorAction SilentlyContinue
+} catch { Check 'the no-version build runs' $false $_.Exception.Message }
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail
