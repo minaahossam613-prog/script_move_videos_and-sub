@@ -291,6 +291,7 @@ public static class MvWin {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, string l);
     public static IntPtr Top(uint target, string title) {
         IntPtr found = IntPtr.Zero;
@@ -311,6 +312,17 @@ public static class MvWin {
             return true;
         }, IntPtr.Zero);
         return found;
+    }
+    public static bool IsEnabled(IntPtr h) { return IsWindowEnabled(h); }
+    public static string DialogText(uint target) {
+        string title = "";
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var c = new StringBuilder(256); GetClassName(h, c, 256);
+            if (pid == target && c.ToString() == "#32770") { var t = new StringBuilder(1024); GetWindowText(h, t, 1024); title = t.ToString(); return false; }
+            return true;
+        }, IntPtr.Zero);
+        return title;
     }
     public static IntPtr Child(IntPtr parent, string clsPart, string text) {
         IntPtr found = IntPtr.Zero;
@@ -333,6 +345,35 @@ public static class MvWin {
     }
 }
 "@
+    # Poll a condition instead of sleeping a fixed time: a busy machine can
+    # be slower than any fixed sleep, which made the close checks flaky
+    # (83/1 once, then 84/0 on the retry). The condition decides readiness.
+    function Wait-Until([scriptblock]$Cond, [int]$TimeoutSec = 20) {
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            try { if (& $Cond) { return $true } } catch {}
+            Start-Sleep -Milliseconds 100
+        }
+        return $false
+    }
+    function Get-ProcDetail($proc) {
+        try { $proc.Refresh() } catch {}
+        $exited = $false
+        try { $exited = $proc.HasExited } catch { $exited = $true }
+        $code = 'n/a'
+        if ($exited) { try { $code = [string]$proc.ExitCode } catch { $code = '?' } }
+        $mainTitle = ''
+        try { $mainTitle = [string]$proc.MainWindowTitle } catch {}
+        $dlgTitle = ''
+        try { $dlgTitle = [string][MvWin]::DialogText([uint32]$proc.Id) } catch {}
+        return ('HasExited=' + $exited + ' ExitCode=' + $code + ' MainWindowTitle="' + $mainTitle + '" Dialog="' + $dlgTitle + '"')
+    }
+    function Close-GuiAndWait($proc, $handle) {
+        [void][MvWin]::PostMessage($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
+        if ($proc.WaitForExit(30000)) { return $true }
+        [void][MvWin]::PostMessage($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        return $proc.WaitForExit(15000)
+    }
     $d = New-Case 'window mode'
     New-File $d 'Best Movies 2024.mp4' | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
@@ -348,14 +389,14 @@ public static class MvWin {
         $btnScan = [MvWin]::Child($h, 'BUTTON', 'Scan')
         Check 'window has the Scan button' ($btnScan -ne [IntPtr]::Zero)
         [void][MvWin]::PostMessage($btnScan, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)   # BM_CLICK
-        Start-Sleep -Seconds 3
-        Check 'window lists the video it found' ([MvWin]::HasText($h, 'Videos read: 1'))
+        $scanReady = Wait-Until { [MvWin]::HasText($h, 'Videos read: 1') } 20
+        Check 'window lists the video it found' $scanReady ('scan not ready in 20s :: ' + (Get-ProcDetail $p))
         Check 'window has the match list' (-not ([MvWin]::Child($h, 'SysListView32', '*') -eq [IntPtr]::Zero))
 
         [void][MvWin]::PostMessage([MvWin]::Child($h, 'BUTTON', 'Move checked'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-        Start-Sleep -Seconds 2
+        [void](Wait-Until { [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', '&Yes') -ne [IntPtr]::Zero } 20)
         $yes = [MvWin]::Child([MvWin]::Dialog([uint32]$p.Id), 'BUTTON', '&Yes')
-        Check 'window asks before it moves' ($yes -ne [IntPtr]::Zero)
+        Check 'window asks before it moves' ($yes -ne [IntPtr]::Zero) (Get-ProcDetail $p)
         [void][MvWin]::PostMessage($yes, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
         # wait for the files (the window can be slow when the machine is busy)
         $videoIn = Join-Path $d 'Best Movies\Best Movies 2024.mp4'
@@ -371,13 +412,14 @@ public static class MvWin {
             if ($ok -ne [IntPtr]::Zero) { [void][MvWin]::PostMessage($ok, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) }
             Start-Sleep -Milliseconds 600
         }
-        [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
-        $closed = $p.WaitForExit(15000)
-        if (-not $closed) {
-            [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-            $closed = $p.WaitForExit(8000)
-        }
-        Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
+        # The move ends with an automatic rescan; wait until no dialog is open
+        # and the Scan button is back, so the close does not land mid-work.
+        [void](Wait-Until { [MvWin]::Dialog([uint32]$p.Id) -eq [IntPtr]::Zero } 20)
+        [void](Wait-Until { $b = [MvWin]::Child($h, 'BUTTON', 'Scan'); ($b -ne [IntPtr]::Zero) -and [MvWin]::IsEnabled($b) } 20)
+        $closed = Close-GuiAndWait $p $h
+        $exitOk = $false
+        if ($closed) { try { $exitOk = ($p.ExitCode -eq 0) } catch {} }
+        Check 'section 11 window closes with exit code 0' ($closed -and $exitOk) (Get-ProcDetail $p)
     }
     if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }
     Start-Sleep -Milliseconds 500
@@ -397,7 +439,8 @@ if (-not [Environment]::UserInteractive) {
         Start-Sleep -Milliseconds 250
         if (-not $p.HasExited) { $p.Refresh(); if ($p.MainWindowTitle -eq 'Move Videos and Subtitles') { $h = $p.MainWindowHandle } }
     }
-    Start-Sleep -Seconds 3   # the window exists before its controls are added
+    # The window exists before its controls are added; wait for Settings to be usable.
+    if ($h -ne [IntPtr]::Zero) { [void](Wait-Until { $b = [MvWin]::Child($h, 'BUTTON', 'Settings'); ($b -ne [IntPtr]::Zero) -and [MvWin]::IsEnabled($b) } 20) }
     Check 'window opens' ($h -ne [IntPtr]::Zero) 'no window after 15 seconds'
     if ($h -ne [IntPtr]::Zero) {
         $btn = [MvWin]::Child($h, 'BUTTON', 'Settings')
@@ -410,7 +453,7 @@ if (-not [Environment]::UserInteractive) {
         }
         Check 'settings window opens' ($dlg -ne [IntPtr]::Zero)
         if ($dlg -ne [IntPtr]::Zero) {
-            Start-Sleep -Seconds 2   # the window exists before its controls are added
+            [void](Wait-Until { [MvWin]::Child($dlg, 'EDIT', '75') -ne [IntPtr]::Zero } 20)   # controls may lag the window
             Check 'how-it-works page is there' ([MvWin]::HasText($dlg, 'How the program works'))
             $score = [MvWin]::Child($dlg, 'EDIT', '75')
             Check 'score box shows 75' ($score -ne [IntPtr]::Zero)
@@ -420,18 +463,19 @@ if (-not [Environment]::UserInteractive) {
             Check 'settings has the score box' ([MvWin]::HasText($dlg, 'Minimum match score (1-100):'))
             if ($score -ne [IntPtr]::Zero) { [void][MvWin]::SendMessage($score, 0x000C, [IntPtr]::Zero, '60') }
             [void][MvWin]::PostMessage([MvWin]::Child($dlg, 'BUTTON', 'Save'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-            Start-Sleep -Milliseconds 800
+            [void](Wait-Until { [MvWin]::HasText($dlg, 'Saved. The next Scan uses these values.') } 20)
             [void][MvWin]::PostMessage([MvWin]::Child($dlg, 'BUTTON', 'Close'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-            Start-Sleep -Milliseconds 800
-            Check 'settings window closes' ([MvWin]::Top([uint32]$p.Id, 'Settings') -eq [IntPtr]::Zero)
+            $settingsGone = Wait-Until { [MvWin]::Top([uint32]$p.Id, 'Settings') -eq [IntPtr]::Zero } 20
+            Check 'settings window closes' $settingsGone (Get-ProcDetail $p)
         }
         [void][MvWin]::PostMessage([MvWin]::Child($h, 'BUTTON', 'Scan'), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-        Start-Sleep -Seconds 3
-        Check '60% now finds a 62% match' ([MvWin]::HasText($h, '1 match(es) ready'))
-        [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CLOSE
-        $closed = $p.WaitForExit(15000)
-        if (-not $closed) { [void][MvWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero); $closed = $p.WaitForExit(8000) }
-        Check 'window closes with exit code 0' ($closed -and ($p.ExitCode -eq 0)) ('closed: ' + $closed)
+        $ready60 = Wait-Until { [MvWin]::HasText($h, '1 match(es) ready') } 20
+        Check '60% now finds a 62% match' $ready60 ('scan not ready in 20s :: ' + (Get-ProcDetail $p))
+        [void](Wait-Until { $b = [MvWin]::Child($h, 'BUTTON', 'Scan'); ($b -ne [IntPtr]::Zero) -and [MvWin]::IsEnabled($b) } 20)
+        $closed = Close-GuiAndWait $p $h
+        $exitOk = $false
+        if ($closed) { try { $exitOk = ($p.ExitCode -eq 0) } catch {} }
+        Check 'section 12 window closes with exit code 0' ($closed -and $exitOk) (Get-ProcDetail $p)
     }
     if (-not $p.HasExited) { try { $p.Kill(); $p.WaitForExit(5000) } catch {} }
     Start-Sleep -Milliseconds 500

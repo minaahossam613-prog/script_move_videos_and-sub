@@ -523,6 +523,44 @@ $msgNew = Get-Thrown { $script:info21 = Assert-ExeOutput $new21 $since21 }
 Check 'a new exe passes the check' (-not $msgNew -and $script:info21 -and $script:info21.Length -eq 3) $msgNew
 Remove-Item -LiteralPath $tmp21b -Recurse -Force -ErrorAction SilentlyContinue
 
+# ---------------------------------------------------------------- common words are indexed too (review note 2)
+Write-Host '22. A companion found only through a common word' -ForegroundColor Cyan
+try {
+    $tmp22 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore22_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp22 'Movie Part') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp22 'Movie Part.mp4'), 'x')
+    # "Part Movie" scores 1.0 against the video but its key differs, so only the word
+    # index can find it. The filler subtitles make "movie" and "part" common words:
+    # more than half of all other files carry them, past the old skip limit.
+    [IO.File]::WriteAllText((Join-Path $tmp22 'Part Movie.srt'), 'x')
+    for ($i22 = 1; $i22 -le 12; $i22++) {
+        [IO.File]::WriteAllText((Join-Path $tmp22 "Movie Part $i22.srt"), 'x')
+    }
+    $scan22 = Get-ScanResult $tmp22 'A'
+    $item22 = @($scan22.Plan | Where-Object { $_.Video.Name -eq 'Movie Part.mp4' })
+    $extra22 = @()
+    if ($item22.Count -eq 1) { $extra22 = @($item22[0].Extra | ForEach-Object { $_.Name }) }
+    Check 'the common-word companion is found' ($extra22 -contains 'Part Movie.srt') ($extra22 -join ', ')
+    Remove-Item -LiteralPath $tmp22 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'common-word scan runs' $false $_.Exception.Message }
+
+# ---------------------------------------------------------------- shared-word bound keeps valid matches (perf fix)
+Write-Host '23. A match the bound allows is still found' -ForegroundColor Cyan
+try {
+    $tmp23 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore23_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $tmp23 'Alpha Beta Gamma Delta') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $tmp23 'Alpha Beta Gamma Delta.mp4'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp23 'Alpha Beta Gamma Extra.srt'), 'x')
+    [IO.File]::WriteAllText((Join-Path $tmp23 'Alpha Beta Gamma Delta.srt'), 'x')
+    $scan23 = Get-ScanResult $tmp23 'A'
+    $item23 = @($scan23.Plan | Where-Object { $_.Video.Name -eq 'Alpha Beta Gamma Delta.mp4' })
+    $names23 = @()
+    if ($item23.Count -eq 1) { $names23 = @($item23[0].Extra | ForEach-Object { $_.Name }) }
+    Check 'a scored companion at the bound is found' ($names23 -contains 'Alpha Beta Gamma Extra.srt') ($names23 -join ', ')
+    Check 'the exact companion is still found' ($names23 -contains 'Alpha Beta Gamma Delta.srt') ($names23 -join ', ')
+    Remove-Item -LiteralPath $tmp23 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'bound scan runs' $false $_.Exception.Message }
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail

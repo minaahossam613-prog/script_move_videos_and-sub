@@ -21,12 +21,10 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
     # so a video only scores the folders that share at least one word with it.
     # A folder with no shared word scores 0, exactly as the full loop decided.
     $wordToFolders = @{}
-    $folderByPath = @{}
     $folderTokSet = @{}
     foreach ($f in $folders) {
         $folderTokens = @(Get-ScoreTokens $f.Name)
         $folderTok[$f.FullName] = $folderTokens
-        $folderByPath[$f.FullName] = $f
         $set = New-Object 'System.Collections.Generic.HashSet[string]'
         foreach ($w in $folderTokens) { [void]$set.Add($w) }
         $folderTokSet[$f.FullName] = $set
@@ -42,50 +40,43 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
 
     # Plan 3.1: each other file gets its Keys and its score words once, here at the start.
     # Get-CompanionMatches then reuses them instead of recomputing them for every video.
-    $othersInfo = @($others | ForEach-Object {
-        $keys = @(Get-Stems $_.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ })
-        [pscustomobject]@{
-            File      = $_
+    $othersInfo = @()
+    $oi = 0
+    foreach ($o in $others) {
+        $keys = @(Get-Stems $o.Name | ForEach-Object { Get-Key $_ } | Where-Object { $_ })
+        # Keep each key's score words as its own array. A plain @(...) here flattens them
+        # into single words, so Get-CompanionMatches would score word against word.
+        $keyScores = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($k in $keys) { $keyScores.Add([object[]]@(Get-ScoreTokens $k)) }
+        $keyScoresArr = $keyScores.ToArray()
+        $othersInfo += [pscustomobject]@{
+            File      = $o
             Keys      = $keys
-            KeyScores = @($keys | ForEach-Object { @(Get-ScoreTokens $_) })
-            Ext       = $_.Extension.ToLower()
+            KeyScores = $keyScoresArr
+            KeyCounts = @($keyScoresArr | ForEach-Object { @($_).Count })
+            Idx       = $oi
+            Ext       = $o.Extension.ToLower()
         }
-    })
+        $oi++
+    }
     $skipped = $allVideos.Count - $videos.Count
 
-    # Plan 3.1: inverted companion indexes, built once. Each score word and each exact key
-    # points to the other files that carry it, so a video only scores its own candidates.
-    # A word carried by more than a quarter of the other files is too common to narrow the
-    # pool (for example "movie" in every name), so it is left out of the index. It still
-    # counts in the score itself, so no result changes; candidates come from rarer words
-    # or from the exact key.
-    $compByKey = @{}
+    # Plan 3.1: one inverted companion index, built once. Each score word points to the
+    # positions (Idx) of the other files that carry it, so a video only scores its own
+    # candidates and gathering them stays cheap even when every name shares words.
+    # Every word is indexed, common ones too, and there is no separate exact-key index:
+    # a file with the same key as the video shares its words, so the word index finds it.
+    # Skipping common words would lose valid matches (review note 2).
     $compByWord = @{}
-    $wordCount = @{}
-    foreach ($info in $othersInfo) {
-        foreach ($k in $info.Keys) {
-            if (-not $k) { continue }
-            if (-not $compByKey.ContainsKey($k)) { $compByKey[$k] = @() }
-            $compByKey[$k] += $info
-        }
-        $words = New-Object 'System.Collections.Generic.HashSet[string]'
-        foreach ($ks in $info.KeyScores) { foreach ($w in $ks) { [void]$words.Add($w) } }
-        foreach ($w in $words) {
-            if (-not $wordCount.ContainsKey($w)) { $wordCount[$w] = 0 }
-            $wordCount[$w]++
-        }
-    }
-    $wordLimit = [math]::Max(8, [int]($othersInfo.Count / 4))
     foreach ($info in $othersInfo) {
         $words = New-Object 'System.Collections.Generic.HashSet[string]'
         foreach ($ks in $info.KeyScores) { foreach ($w in $ks) { [void]$words.Add($w) } }
         foreach ($w in $words) {
-            if ($wordCount[$w] -gt $wordLimit) { continue }
-            if (-not $compByWord.ContainsKey($w)) { $compByWord[$w] = @() }
-            $compByWord[$w] += $info
+            if (-not $compByWord.ContainsKey($w)) { $compByWord[$w] = New-Object 'System.Collections.Generic.List[int]' }
+            $compByWord[$w].Add([int]$info.Idx)
         }
     }
-    $script:CompanionIndex = [pscustomobject]@{ ByKey = $compByKey; ByWord = $compByWord }
+    $script:CompanionIndex = [pscustomobject]@{ ByWord = $compByWord; Entries = $othersInfo }
 
     $plan = @(); $noMatch = @()
     $newFolders = @{}   # name (lower case) -> the folder object that the move will create
@@ -237,7 +228,6 @@ function Get-ScanResult([string]$scanPath, [string]$langMode, $OnProgress, $Canc
         SubUnmatched = @($subUnmatched)
         SubWillMove  = $subWillMove
         FolderIndexKeys = $folderIndexKeys
-        CompanionCandidates = @($compByWord.Keys).Count
     }
     $script:CompanionIndex = $null
 }
