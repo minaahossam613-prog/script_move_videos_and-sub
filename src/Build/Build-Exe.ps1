@@ -25,8 +25,13 @@ $iconFile = Join-Path $Root 'Mina.ico'
 $iconArg = @{}
 if (Test-Path -LiteralPath $iconFile) { $iconArg['iconFile'] = $iconFile }
 
+. (Join-Path $PSScriptRoot 'Verify-Exe.ps1')
+
+# ps2exe can fail without an error. Keep the start time and check the file after the build.
+$started = Get-Date
 Invoke-PS2EXE -InputFile $inputFile -OutputFile $outputFile -noConsole -STA -x64 @iconArg `
     -title 'Move Videos' -description 'Move Videos' -product 'Move Videos' `
     -company 'Mina Hossam' -version $Version -copyright 'Mina Hossam' -noOutput
+$info = Assert-ExeOutput $outputFile $started
 
-Write-Host "Built MinaHossam_MoveVideos.exe (version $Version)"
+Write-Host "Built MinaHossam_MoveVideos.exe (version $Version, $($info.Length) bytes)"

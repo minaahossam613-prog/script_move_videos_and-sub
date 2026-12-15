@@ -496,6 +496,33 @@ try {
     Remove-Item -LiteralPath $tmp20b, $err20 -Force -ErrorAction SilentlyContinue
 } catch { Check 'the no-version build runs' $false $_.Exception.Message }
 
+# ---------------------------------------------------------------- exe output check (plan 5.2)
+Write-Host '21. The exe build checks that a new file exists' -ForegroundColor Cyan
+. (Join-Path $proj20 'src/Build/Verify-Exe.ps1')
+$tmp21b = Join-Path ([IO.Path]::GetTempPath()) ('mvcore21b_' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp21b -Force | Out-Null
+$since21 = Get-Date
+function Get-Thrown([scriptblock]$block) {
+    try { & $block | Out-Null; return '' } catch { return $_.Exception.Message }
+}
+$msgMissing = Get-Thrown { Assert-ExeOutput (Join-Path $tmp21b 'none.exe') $since21 }
+Check 'a missing exe stops the build' ($msgMissing -match 'not written') $msgMissing
+$empty21 = Join-Path $tmp21b 'empty.exe'
+[IO.File]::WriteAllBytes($empty21, [byte[]]@())
+$msgEmpty = Get-Thrown { Assert-ExeOutput $empty21 $since21 }
+Check 'an empty exe stops the build' ($msgEmpty -match 'empty') $msgEmpty
+$old21 = Join-Path $tmp21b 'old.exe'
+[IO.File]::WriteAllText($old21, 'x')
+(Get-Item -LiteralPath $old21).LastWriteTime = (Get-Date).AddHours(-2)
+$msgOld = Get-Thrown { Assert-ExeOutput $old21 $since21 }
+Check 'an old exe stops the build' ($msgOld -match 'not rebuilt') $msgOld
+$new21 = Join-Path $tmp21b 'new.exe'
+[IO.File]::WriteAllText($new21, 'new')
+$info21 = $null
+$msgNew = Get-Thrown { $script:info21 = Assert-ExeOutput $new21 $since21 }
+Check 'a new exe passes the check' (-not $msgNew -and $script:info21 -and $script:info21.Length -eq 3) $msgNew
+Remove-Item -LiteralPath $tmp21b -Recurse -Force -ErrorAction SilentlyContinue
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail
