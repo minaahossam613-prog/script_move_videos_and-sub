@@ -561,6 +561,32 @@ try {
     Remove-Item -LiteralPath $tmp23 -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'bound scan runs' $false $_.Exception.Message }
 
+# ---------------------------------------------------------------- ps2exe missing message (plan 5.3)
+Write-Host '24. A missing ps2exe gives a clear message' -ForegroundColor Cyan
+try {
+    $tmp24 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore24_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp24 -Force | Out-Null
+    $out24 = Join-Path $tmp24 'out.txt'
+    $err24 = Join-Path $tmp24 'err.txt'
+    $runner24 = Join-Path $tmp24 'run.ps1'
+    $emptyMods24 = Join-Path $tmp24 'NoModules'
+    New-Item -ItemType Directory -Path $emptyMods24 -Force | Out-Null
+    # Hide ps2exe in a child process by pointing PSModulePath at an empty folder.
+    $runnerText = @(
+        ('$env:PSModulePath = ' + "'" + $emptyMods24.Replace("'", "''") + "'")
+        ("& '" + (Join-Path $proj20 'src/Build/Build-Exe.ps1').Replace("'", "''") + "' -Version 1.2.0.0")
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($runner24, $runnerText)
+    $p24 = Start-Process -FilePath 'powershell.exe' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out24 -RedirectStandardError $err24 -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$runner24
+    $text24 = ''
+    if (Test-Path -LiteralPath $out24) { $text24 += [IO.File]::ReadAllText($out24) }
+    if (Test-Path -LiteralPath $err24) { $text24 += [IO.File]::ReadAllText($err24) }
+    Check 'a build with no ps2exe fails' ($p24.ExitCode -ne 0) "exit=$($p24.ExitCode)"
+    Check 'the failure names ps2exe' ($text24 -match 'ps2exe') $text24
+    Check 'the failure gives the install command' ($text24 -match 'Install-Module ps2exe') $text24
+    Remove-Item -LiteralPath $tmp24 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'the missing-ps2exe build runs' $false $_.Exception.Message }
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail

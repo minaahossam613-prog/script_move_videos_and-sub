@@ -14,6 +14,11 @@ if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw "Bad -Version '$Version'. Use four numbers, like 1.2.0.0"
 }
 
+# Give a clear message with the install command when ps2exe is missing.
+if (-not (Get-Module -ListAvailable -Name ps2exe)) {
+    throw 'ps2exe is not installed. Install it with: Install-Module ps2exe'
+}
+
 Import-Module ps2exe -ErrorAction Stop
 
 $inputFile  = Join-Path $Root 'move_videos.ps1'
