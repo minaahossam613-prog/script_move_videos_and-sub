@@ -357,6 +357,12 @@ function Show-Gui {
             return
         }
         if ($script:bgHandle) { return }
+        # Plan 5.5: a sensitive folder needs an explicit Yes before the scan starts.
+        if (Test-SensitiveFolder $path) {
+            $warn = "This folder is sensitive:`r`n`r`n$path`r`n`r`nIt is the Windows folder, a drive root, or the user folder.`r`nScan it anyway?"
+            $answer = [Windows.Forms.MessageBox]::Show($warn, 'Move Videos', 'YesNo', 'Warning')
+            if ($answer -ne 'Yes') { return }
+        }
         $mode = 'A'
         if ($u.RbArabic.Checked) { $mode = 'R' } elseif ($u.RbOther.Checked) { $mode = 'E' }
         $u.BtnScan.Enabled = $false

@@ -60,6 +60,15 @@ $Path = $env:BATDIR
 Load-Settings
 $lastFolderTxt = Get-LastFolder
 if ($lastFolderTxt -and (Test-Path -LiteralPath $lastFolderTxt -PathType Container)) { $Path = $lastFolderTxt }
+# Plan 5.5: a sensitive folder needs an explicit Yes before the scan starts.
+if (Test-SensitiveFolder $Path) {
+    Write-Host "`nWarning: this folder is sensitive." -ForegroundColor Yellow
+    Write-Host "  $Path" -ForegroundColor Yellow
+    Write-Host "It is the Windows folder, a drive root, or the user folder." -ForegroundColor Yellow
+    Write-Host "Scan it anyway? (Y/N): " -NoNewline
+    $okSensitive = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
+    if ($okSensitive -ne 'Y') { Write-Host "`nCancelled."; exit 0 }
+}
 $scan = Get-ScanResult $Path $mode
 Set-LastFolder $scan.Path
 try { Save-Settings } catch {}

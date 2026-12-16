@@ -76,3 +76,29 @@ function Get-Stems([string]$fileName) {
     $list
 }
 
+# Plan 5.5: folders that need an explicit Yes before a scan.
+# True for the Windows folder or a folder inside it, a drive root, the user
+# profile folder, and the folder that holds the user profiles (C:\Users).
+# Normal folders inside the profile (Desktop, Downloads, Temp ...) are not sensitive.
+function Test-SensitiveFolder([string]$Path) {
+    if (-not $Path) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return $false }
+    if ($full -eq '') { return $false }
+    $cmp = [StringComparison]::OrdinalIgnoreCase
+    $root = [string][IO.Path]::GetPathRoot($full)
+    if ($root -and $root.TrimEnd('\', '/').Equals($full, $cmp)) { return $true }   # C: or \\server\share
+    $win = [string]$env:SystemRoot
+    if ($win) {
+        $win = [IO.Path]::GetFullPath($win).TrimEnd('\', '/')
+        if ($full.Equals($win, $cmp) -or $full.StartsWith($win + '\', $cmp)) { return $true }
+    }
+    $profile = [string]$env:USERPROFILE
+    if ($profile) {
+        $profile = [IO.Path]::GetFullPath($profile).TrimEnd('\', '/')
+        if ($full.Equals($profile, $cmp)) { return $true }
+        $users = [IO.Path]::GetDirectoryName($profile)
+        if ($users -and $full.Equals($users.TrimEnd('\', '/'), $cmp)) { return $true }
+    }
+    return $false
+}
+

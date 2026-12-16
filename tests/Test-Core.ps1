@@ -587,6 +587,25 @@ try {
     Remove-Item -LiteralPath $tmp24 -Recurse -Force -ErrorAction SilentlyContinue
 } catch { Check 'the missing-ps2exe build runs' $false $_.Exception.Message }
 
+# ---------------------------------------------------------------- sensitive folders (plan 5.5)
+Write-Host '25. Sensitive folders need an explicit confirmation' -ForegroundColor Cyan
+try {
+    $sysRoot25 = ([string]$env:SystemRoot).TrimEnd('\')
+    Check 'the Windows folder is sensitive' (Test-SensitiveFolder $sysRoot25) $sysRoot25
+    Check 'a folder inside Windows is sensitive' (Test-SensitiveFolder (Join-Path $sysRoot25 'System32'))
+    $drive25 = [IO.Path]::GetPathRoot($sysRoot25)
+    Check 'a drive root is sensitive' (Test-SensitiveFolder $drive25) $drive25
+    $profile25 = ([string]$env:USERPROFILE).TrimEnd('\')
+    Check 'the user folder is sensitive' (Test-SensitiveFolder $profile25) $profile25
+    Check 'the folder that holds the user folders is sensitive' (Test-SensitiveFolder ([IO.Path]::GetDirectoryName($profile25)))
+    $tmp25 = Join-Path ([IO.Path]::GetTempPath()) ('mvcore25_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp25 -Force | Out-Null
+    # The temp folder sits inside the user folder, but it is a normal working folder.
+    Check 'a normal folder is not sensitive' (-not (Test-SensitiveFolder $tmp25)) $tmp25
+    Check 'a Windows path with a different case is sensitive' (Test-SensitiveFolder ($sysRoot25.ToUpper() + '\System32'))
+    Remove-Item -LiteralPath $tmp25 -Recurse -Force -ErrorAction SilentlyContinue
+} catch { Check 'sensitive folder test runs' $false $_.Exception.Message }
+
 # ---------------------------------------------------------------- result
 Write-Host ''
 $total = $script:pass + $script:fail

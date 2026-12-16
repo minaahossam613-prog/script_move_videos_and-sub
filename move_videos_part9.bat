@@ -112,6 +112,32 @@ function Get-Stems([string]$fileName) {
     $list
 }
 
+# Plan 5.5: folders that need an explicit Yes before a scan.
+# True for the Windows folder or a folder inside it, a drive root, the user
+# profile folder, and the folder that holds the user profiles (C:\Users).
+# Normal folders inside the profile (Desktop, Downloads, Temp ...) are not sensitive.
+function Test-SensitiveFolder([string]$Path) {
+    if (-not $Path) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') } catch { return $false }
+    if ($full -eq '') { return $false }
+    $cmp = [StringComparison]::OrdinalIgnoreCase
+    $root = [string][IO.Path]::GetPathRoot($full)
+    if ($root -and $root.TrimEnd('\', '/').Equals($full, $cmp)) { return $true }   # C: or \\server\share
+    $win = [string]$env:SystemRoot
+    if ($win) {
+        $win = [IO.Path]::GetFullPath($win).TrimEnd('\', '/')
+        if ($full.Equals($win, $cmp) -or $full.StartsWith($win + '\', $cmp)) { return $true }
+    }
+    $profile = [string]$env:USERPROFILE
+    if ($profile) {
+        $profile = [IO.Path]::GetFullPath($profile).TrimEnd('\', '/')
+        if ($full.Equals($profile, $cmp)) { return $true }
+        $users = [IO.Path]::GetDirectoryName($profile)
+        if ($users -and $full.Equals($users.TrimEnd('\', '/'), $cmp)) { return $true }
+    }
+    return $false
+}
+
 # Match score: half precision (words of the video found in the folder),
 # half coverage (words of the folder found in the video). A short folder name alone can not reach 100%.
 function Get-MatchScore($videoTokens, $folderTokens) {
@@ -1642,6 +1668,12 @@ function Show-Gui {
             return
         }
         if ($script:bgHandle) { return }
+        # Plan 5.5: a sensitive folder needs an explicit Yes before the scan starts.
+        if (Test-SensitiveFolder $path) {
+            $warn = "This folder is sensitive:`r`n`r`n$path`r`n`r`nIt is the Windows folder, a drive root, or the user folder.`r`nScan it anyway?"
+            $answer = [Windows.Forms.MessageBox]::Show($warn, 'Move Videos', 'YesNo', 'Warning')
+            if ($answer -ne 'Yes') { return }
+        }
         $mode = 'A'
         if ($u.RbArabic.Checked) { $mode = 'R' } elseif ($u.RbOther.Checked) { $mode = 'E' }
         $u.BtnScan.Enabled = $false
@@ -2155,6 +2187,15 @@ $Path = $env:BATDIR
 Load-Settings
 $lastFolderTxt = Get-LastFolder
 if ($lastFolderTxt -and (Test-Path -LiteralPath $lastFolderTxt -PathType Container)) { $Path = $lastFolderTxt }
+# Plan 5.5: a sensitive folder needs an explicit Yes before the scan starts.
+if (Test-SensitiveFolder $Path) {
+    Write-Host "`nWarning: this folder is sensitive." -ForegroundColor Yellow
+    Write-Host "  $Path" -ForegroundColor Yellow
+    Write-Host "It is the Windows folder, a drive root, or the user folder." -ForegroundColor Yellow
+    Write-Host "Scan it anyway? (Y/N): " -NoNewline
+    $okSensitive = (Normalize-Input (Read-LineAnim)).Trim().ToUpper()
+    if ($okSensitive -ne 'Y') { Write-Host "`nCancelled."; exit 0 }
+}
 $scan = Get-ScanResult $Path $mode
 Set-LastFolder $scan.Path
 try { Save-Settings } catch {}
