@@ -58,8 +58,10 @@ $batLines = @(
     'set "BATDIR=%~dp0"',
     'set "BATFILE=%~f0"',
     'set "SELFFILE=%~f0"',
-    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$c = Get-Content -LiteralPath $env:SELFFILE -Encoding UTF8 -Raw; Invoke-Expression (($c -split ''#PS_START#'')[-1])"',
-    'exit /b',
+    # Plan 5.4: write the body to a temp .ps1 in %TEMP% and run that file, then delete it.
+    # If the temp file can not be written, show an error and stop with exit code 1. No Invoke-Expression.
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "$c = Get-Content -LiteralPath $env:SELFFILE -Encoding UTF8 -Raw; $b = ($c -split ''#PS_START#'')[-1]; $t = Join-Path ([IO.Path]::GetTempPath()) (''move_videos_run_'' + [guid]::NewGuid().ToString(''N'') + ''.ps1''); try { [IO.File]::WriteAllText($t, $b, (New-Object Text.UTF8Encoding($true))) } catch { [Console]::Error.WriteLine(''Cannot write a temp script in '' + [IO.Path]::GetTempPath() + ''. '' + $_.Exception.Message + '' Run move_videos.ps1 or the .exe instead.''); exit 1 }; $env:MV_BASEDIR = $env:BATDIR; $env:MV_SELF = $env:BATFILE; try { & $t } finally { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }"',
+    'exit /b %errorlevel%',
     '',
     '#PS_START#'
 )

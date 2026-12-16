@@ -10,6 +10,12 @@ The program does **not** copy files. It takes each video out of the main folder 
 - Check the match list on screen before you press `A` (move all).
 - Each run writes a log file (`move_log_YYYYMMDD_HHMMSS.txt`) inside the new folder, or in the scanned folder when the run makes no new folder. Each line shows the old path and the new path. Use it to move files back.
 
+## Warning: do not run the `.bat` from a shared folder
+
+`move_videos_part9.bat` holds its PowerShell part inside the same file. The `.bat` copies that part to a temporary `.ps1` file in your own temp folder and runs that file. It does not pass the text to `Invoke-Expression`. If the temp folder can not be used, the `.bat` shows an error message and stops. Use `move_videos.ps1` or the `.exe` instead.
+
+A user who can change the `.bat` before you start it can change what it runs. Keep the `.bat` in a folder that only you can write to. Do not run it from a folder that other users share or can change.
+
 ## Requirements
 
 - Windows 10 or 11.
@@ -170,5 +176,5 @@ To build only the two script files, run `build.ps1 -SkipExe`.
 ## The three files
 
 - `move_videos.ps1`: the main script. It is built from `src/`.
-- `move_videos_part9.bat`: the same body inside a `.bat` file. It is built from `src/`. Use the `.bat` also when the folder path has unusual characters.
+- `move_videos_part9.bat`: the same body inside a `.bat` file. It is built from `src/`. Use the `.bat` also when the folder path has unusual characters. It runs its body from a temporary `.ps1` file in your temp folder.
 - `MinaHossam_MoveVideos.exe`: a packaged copy of `move_videos.ps1`. It has the same behaviour.

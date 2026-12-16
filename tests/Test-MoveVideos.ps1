@@ -136,12 +136,34 @@ $d = New-Case "bat it's a test folder" -Bat
 New-File $d 'Best Movies 2024.mp4' | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
 New-File $d 'Best Movies 2024.en.srt' | Out-Null
+$tmpDir = [IO.Path]::GetTempPath()
+$tmpBefore = @(Get-ChildItem -LiteralPath $tmpDir -Filter 'move_videos_run_*.ps1' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
 $r = Invoke-Case $d "`nY`n`n`n" -Bat
 Check 'exit code 0' ($r.Exit -eq 0) ("exit " + $r.Exit + ' :: ' + $r.Text)
 Check 'no "handle is invalid" error' (-not ($r.Text -match 'handle is invalid')) $r.Text
 Check 'video moved' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))
 Check 'subtitle moved' (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.en.srt'))
 Check 'log file written' ((Get-LogFile $d).Count -eq 1)
+$tmpAfter = @(Get-ChildItem -LiteralPath $tmpDir -Filter 'move_videos_run_*.ps1' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+Check 'the temp .ps1 is deleted after the run' (@($tmpAfter | Where-Object { $tmpBefore -notcontains $_ }).Count -eq 0) ($tmpAfter -join ', ')
+
+# 3b. .bat stops with an error when the temp folder can not be written
+Write-Host '3b. .bat stops with an error when the temp folder can not be written' -ForegroundColor Cyan
+$d = New-Case 'bat temp folder fails' -Bat
+New-File $d 'Best Movies 2024.mp4' | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $d 'Best Movies') | Out-Null
+$notDir = Join-Path $ioDir 'not_a_dir.txt'
+Set-Content -LiteralPath $notDir -Value 'x' -Encoding ASCII
+$oldTmp = $env:TMP; $oldTemp = $env:TEMP
+try {
+    $env:TMP = $notDir; $env:TEMP = $notDir
+    $r = Invoke-Case $d "`nY`n`n`n" -Bat
+} finally {
+    $env:TMP = $oldTmp; $env:TEMP = $oldTemp
+}
+Check 'exit code 1 when the temp .ps1 can not be written' ($r.Exit -eq 1) ("exit " + $r.Exit + ' :: ' + $r.Text)
+Check 'error message tells the user what to do' (($r.Text -match 'Cannot write a temp script') -and ($r.Text -match 'move_videos\.ps1')) $r.Text
+Check 'video not moved when the .bat stops' (-not (Test-Path -LiteralPath (Join-Path $d 'Best Movies\Best Movies 2024.mp4'))) $r.Text
 
 # ---------------------------------------------------------------- 4. score = average of precision and coverage
 Write-Host '4. match score is the average of both sides' -ForegroundColor Cyan
@@ -272,6 +294,12 @@ Check '.bat uses CRLF only' (($bi3.LoneLF -eq 0) -and ($bi3.CRLF -gt 0)) ("lone 
 $mdText = [IO.File]::ReadAllText($mdPath)
 Check 'README warns that files are moved' ($mdText -match 'Warning: this program MOVES your files')
 Check 'README lists the changes' ($mdText -match 'Changes in this version')
+Check 'README warns not to run the .bat from a shared folder' ($mdText -match 'shared folder') 'the README has no warning about a shared folder'
+Check 'README says the .bat stops if the temp folder can not be used' ($mdText -match 'shows an error message and stops') 'the README does not say that the .bat stops'
+$batCmd = @($batText -split "`r`n" | Where-Object { $_ -match 'powershell -NoProfile' }) -join "`n"
+Check '.bat runs its body from a temp .ps1' (($batCmd -match 'GetTempPath') -and ($batCmd -match '& \$t') -and ($batCmd -match 'Remove-Item')) $batCmd
+Check '.bat has no Invoke-Expression' (-not ($batCmd -match 'Invoke-Expression')) $batCmd
+Check '.bat stops with exit code 1 if the temp file can not be written' (($batCmd -match 'Error\.WriteLine') -and ($batCmd -match 'exit 1')) $batCmd
 
 # ---------------------------------------------------------------- 11. window mode
 Write-Host '11. window mode (opens, scans, moves the ticked files, closes)' -ForegroundColor Cyan

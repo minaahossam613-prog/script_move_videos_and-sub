@@ -10,7 +10,13 @@ $scriptPath = $MyInvocation.MyCommand.Path
 if ($scriptPath -and -not [IO.Path]::IsPathRooted($scriptPath)) {
     try { $scriptPath = [IO.Path]::GetFullPath($scriptPath) } catch { $scriptPath = $null }
 }
-if ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+if ($env:MV_BASEDIR -and $env:MV_SELF) {
+    # Plan 5.4: the .bat runs its body from a temp .ps1 in %TEMP%. It passes the real
+    # folder and file here, so the temp path is not used.
+    $env:BATDIR  = $env:MV_BASEDIR
+    $env:BATFILE = $env:MV_SELF
+}
+elseif ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     $env:BATDIR  = Split-Path -Parent $scriptPath                       # folder the script or exe sits in
     $env:BATFILE = $scriptPath                                          # the script itself (never moved)
 }
